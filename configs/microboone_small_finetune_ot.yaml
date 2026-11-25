@@ -5,13 +5,13 @@ num_feat: 4
 size: small
 local_interaction: false
 num_coord: 3
-K: 10
+K: 5
 interaction_type: ot
 num_classes: 2
 mode: classifier
 batch: 8
 #save_tag: microboone_small_finetune_ot
-pretrain_tag: pretrain_small
+pretrain_tag: pretrain_s
 fine_tune: true
 interaction: true
 epoch: 15

@@ -11,6 +11,6 @@ use_pid: true
 use_add: true
 use_event_loss: true
 batch: 16
-save_tag: pretrain_large
+save_tag: pretrain_l
 indir: /pscratch/sd/v/vmikuni/PET/checkpoints
 outdir: /pscratch/sd/v/vmikuni/Omnilearned/outputs

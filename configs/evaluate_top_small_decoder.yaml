@@ -4,7 +4,7 @@ size: small
 persistent_workers: false
 check_remote: false
 dataset: top
-num_tokens: 10
+num_tokens: 4
 num_part: 150
 mode: encoder
 num_classes: 2

@@ -7,7 +7,7 @@ size: small
 local_interaction: false
 interaction: false
 num_coord: 3
-K: 10
+K: 5
 interaction_type: ot
 num_classes: 2
 mode: classifier
