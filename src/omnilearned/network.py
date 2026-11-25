@@ -176,6 +176,8 @@ class PET2(nn.Module):
                 act_layer=act_layer,
                 mlp_drop=mlp_drop,
                 attn_drop=attn_drop,
+                num_classes=num_classes,
+                skip_pid=(num_classes == 1),
             )
             self.encoder_mlp = MLP(
                 base_dim,
@@ -184,7 +186,7 @@ class PET2(nn.Module):
                 act_layer=act_layer,
                 drop=mlp_drop,
             )
-            self.encoder_norm = nn.LayerNorm(input_dim)
+            self.encoder_norm = nn.LayerNorm((self.num_tokens, input_dim))
 
         self.body.activation_checkpointing = activation_checkpointing
         for module in self.modules():
@@ -273,7 +275,7 @@ class PET2(nn.Module):
                     self.encoder_mlp(x_body[:, : self.num_tokens])
                 )
                 # z = latent + 0.05 * torch.randn_like(latent)
-                x_hat, mask_logits = self.decoder(latent)
+                x_hat, mask_logits = self.decoder(latent, y.long())
             if self.mode == "ftag" or self.mode == "segmentation":
                 z_pred = self.generator(x_body, y, mask=body_mask)
 
@@ -309,6 +311,8 @@ class PET_decoder(nn.Module):
         act_layer=nn.GELU,
         mlp_drop=0.1,
         attn_drop=0.1,
+        num_classes=1,
+        skip_pid=False,
     ):
         super().__init__()
 
@@ -319,14 +323,29 @@ class PET_decoder(nn.Module):
         self.base_dim = base_dim
         self.num_particles = num_particles
         self.num_features = num_features
-        self.num_heads = num_heads
-        self.head_dim = base_dim // num_heads
+        self.skip_pid = skip_pid
 
-        # Existing modules: names and shapes are preserved.
-        self.input_proj = nn.Linear(input_dim, base_dim)
+        if not self.skip_pid:
+            self.pid_embed = nn.Sequential(
+                nn.Embedding(num_classes, base_dim),
+                MLP(
+                    base_dim,
+                    int(mlp_ratio * base_dim),
+                    out_features=base_dim,
+                    act_layer=act_layer,
+                    drop=mlp_drop,
+                ),
+            )
 
+        self.input_proj = MLP(
+            input_dim,
+            int(mlp_ratio * base_dim),
+            out_features=base_dim,
+            act_layer=act_layer,
+            drop=mlp_drop,
+            norm_layer=norm_layer,
+        )
         self.particle_token = nn.Parameter(torch.zeros(1, num_particles, base_dim))
-
         self.in_blocks = nn.ModuleList(
             [
                 TokenAttBlock(
@@ -355,29 +374,6 @@ class PET_decoder(nn.Module):
         self.out = nn.Linear(base_dim, num_features)
         self.mask_out = nn.Linear(base_dim, 1)
 
-        # New decoder-only modules.
-        # One angular anchor per latent token.
-        self.anchor_head = nn.Linear(base_dim, 2)
-
-        # Provisional angular position of each output particle.
-        self.position_head = nn.Linear(base_dim, 2)
-
-        self.group_query_norm = nn.LayerNorm(base_dim)
-        self.group_context_norm = nn.LayerNorm(base_dim)
-
-        self.group_q = nn.Linear(base_dim, base_dim)
-        self.group_k = nn.Linear(base_dim, base_dim)
-        self.group_v = nn.Linear(base_dim, base_dim)
-        self.group_out = nn.Linear(base_dim, base_dim)
-
-        self.group_attn_drop = attn_drop
-
-        # T has units of squared angular distance.
-        self.log_group_temperature = nn.Parameter(torch.tensor(0.25).log())
-
-        # Zero contribution initially: preserves the old forward behavior.
-        self.group_gate = nn.Parameter(torch.zeros(()))
-
         self.initialize_weights()
 
     def initialize_weights(self):
@@ -389,64 +385,20 @@ class PET_decoder(nn.Module):
         self.apply(_init_weights)
         nn.init.normal_(self.particle_token, std=0.02)
 
-        # Small initial angular offsets.
-        nn.init.normal_(self.anchor_head.weight, std=0.02)
-        nn.init.normal_(self.position_head.weight, std=0.02)
-
-    def forward(self, c):
-        B, K, _ = c.shape
+    def forward(self, c, y):
+        B = c.shape[0]
         context = self.input_proj(c)
 
         particles = self.particle_token.expand(B, -1, -1)
 
-        # Original decoder pathway.
         x = torch.cat([particles, context], dim=1)
+        if not self.skip_pid and y is not None:
+            x = x + self.pid_embed(y).unsqueeze(1)
+
         for blk in self.in_blocks:
             x = blk(x)
 
         particles = x[:, : self.num_particles]
-
-        # Anchors and provisional positions: (delta eta, delta phi).
-        anchors = self.anchor_head(context)  # (B, K, 2)
-        positions = self.position_head(particles)  # (B, M, 2)
-
-        # Calculate geometry in FP32, including under AMP.
-        with torch.autocast(device_type=c.device.type, enabled=False):
-            delta = positions.float().unsqueeze(2) - anchors.float().unsqueeze(
-                1
-            )  # (B, M, K, 2)
-
-            deta = delta[..., 0]
-            dphi = torch.atan2(
-                delta[..., 1].sin(),
-                delta[..., 1].cos(),
-            )
-            distance2 = deta.square() + dphi.square()
-
-            temperature = self.log_group_temperature.float().clamp(-9.0, 5.0).exp()
-            attention_bias = -distance2 / temperature
-
-        q = self.group_q(self.group_query_norm(particles))
-        normalized_context = self.group_context_norm(context)
-        k = self.group_k(normalized_context)
-        v = self.group_v(normalized_context)
-
-        q = q.reshape(B, self.num_particles, self.num_heads, self.head_dim).transpose(
-            1, 2
-        )
-        k = k.reshape(B, K, self.num_heads, self.head_dim).transpose(1, 2)
-        v = v.reshape(B, K, self.num_heads, self.head_dim).transpose(1, 2)
-
-        grouped = torch.nn.functional.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=attention_bias[:, None].to(q.dtype),
-            dropout_p=self.group_attn_drop if self.training else 0.0,
-        )
-        grouped = grouped.transpose(1, 2).reshape(B, self.num_particles, self.base_dim)
-
-        particles = particles + (self.group_gate.tanh() * self.group_out(grouped))
 
         x = self.fc(particles)
         x_hat = self.out(x)

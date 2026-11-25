@@ -552,7 +552,8 @@ class AttBlock(nn.Module):
     def forward(self, x, mask=None, attn_mask=None, skip=None, offsets=None):
         if self.skip_linear is not None and skip is not None:
             x = self.skip_linear(torch.cat([x, skip], dim=-1)) * mask
-
+        if mask is None:
+            mask = torch.ones_like(x[:, :, 0:1]).bool() if mask is None else mask
         if self.use_attn:
             x_norm = self.norm1(x * mask)
             x_attn = (

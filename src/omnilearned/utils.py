@@ -5,8 +5,10 @@ from copy import deepcopy
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from scipy.optimize import linear_sum_assignment
 from torch import nn
-from torch.utils.checkpoint import checkpoint
+
+from .matching import gpu_linear_sum_assignment
 
 
 def get_model_parameters(model_size):
@@ -129,72 +131,339 @@ def jet_mass_loss(x_hat, x, mask, mask_logits, eps=1e-8):
     return (per_jet * valid).sum() / valid.sum().clamp_min(1)
 
 
+def jet_efps(features, mask=None, mask_logits=None):
+    """Four connected tree EFPs, with kappa=beta=1 and R=1.
+
+    Order: single edge, two-edge path, three-edge star, three-edge path.
+    Features start with (eta, phi, log pT); eta is used as in the massless
+    mass/EMD losses. Normalized pT weights include sigmoid(mask_logits) for
+    predictions, or a hard validity mask for targets. All four polynomials
+    share the same angular matrix and take O(N**2) work, without matching.
+    """
+    with torch.autocast(device_type=features.device.type, enabled=False):
+        if features.dtype in (torch.float16, torch.bfloat16):
+            features = features.float()
+        valid = (
+            torch.ones(features.shape[:2], device=features.device, dtype=torch.bool)
+            if mask is None
+            else mask.reshape(features.shape[:2]).bool()
+        )
+        # Sanitize padding before any nonlinear operation, including log pT.
+        x = torch.where(valid[..., None], features[..., :3], 0.0)
+        if x.shape[1] == 0:
+            return x.sum((1, 2))[:, None].expand(-1, 4)
+        log_weight = x[..., 2]
+        if mask_logits is not None:
+            logits = mask_logits.reshape(valid.shape).to(x.dtype)
+            logits = torch.where(valid, logits, 0.0)
+            log_weight = log_weight + F.logsigmoid(logits)
+        log_weight = log_weight.masked_fill(~valid, -torch.inf)
+        # Softmax of an empty target must not evaluate (-inf) - (-inf).
+        log_weight = torch.where(valid.any(-1, keepdim=True), log_weight, 0.0)
+        z = log_weight.softmax(-1).masked_fill(~valid, 0.0)
+        deta = x[:, :, None, 0] - x[:, None, :, 0]
+        dphi = x[:, :, None, 1] - x[:, None, :, 1]
+        dphi = (dphi + math.pi).remainder(2 * math.pi) - math.pi
+        # vector_norm supplies a finite zero subgradient for coincident points.
+        theta = torch.linalg.vector_norm(torch.stack((deta, dphi), -1), dim=-1)
+        s = torch.bmm(theta, z.unsqueeze(-1)).squeeze(-1)
+        zs = z * s
+        return torch.stack(
+            (
+                zs.sum(-1),
+                (zs * s).sum(-1),
+                (zs * s.square()).sum(-1),
+                (zs * torch.bmm(theta, zs.unsqueeze(-1)).squeeze(-1)).sum(-1),
+            ),
+            dim=-1,
+        )
+
+
+def jet_efp_loss(x_hat, x, mask, mask_logits, scales=None):
+    """Mean of four standardized SmoothL1 errors over nonempty target jets.
+
+    ``scales`` are fixed positive training-set standard deviations in jet_efps
+    order. train.py estimates them once and stores them in the checkpoint;
+    direct callers may omit them to use unscaled, dimensionless EFP errors.
+    No statistics are estimated from predictions or the current loss batch.
+    """
+    valid = mask.reshape(x.shape[:2]).bool()
+    pred = jet_efps(x_hat, mask_logits=mask_logits)
+    with torch.no_grad():
+        target = jet_efps(x, mask=valid)
+    scale = (
+        pred.new_ones(4)
+        if scales is None
+        else torch.as_tensor(scales, device=pred.device, dtype=pred.dtype).detach()
+    )
+    if scale.shape != (4,):
+        raise ValueError("EFP scales must contain four positive values")
+    error = (pred - target) / scale
+    per_jet = F.smooth_l1_loss(error, torch.zeros_like(error), reduction="none").mean(
+        -1
+    )
+    nonempty = valid.any(-1)
+    return (per_jet * nonempty).sum() / nonempty.sum().clamp_min(1)
+
+
 def emd_loss(
     x_hat,
     x,
     mask,
     mask_logits,
-    R=0.8,
-    blur=0.015,
+    R=1.0,
+    blur=0.02,
     blur_start=None,
-    n_iter=10,
-    scaling=0.5,
-    wrap_phi=False,
+    n_iter=50,
+    scaling=0.2,
+    wrap_phi=True,
     unroll=True,
-    eps=1e-8,
+    eps=None,
 ):
-    """Angular, normalized-pT Sinkhorn transport cost.
+    """Normalized-pT angular transport with the validated 90-step reference.
 
-    Differentiates every iteration by default, with checkpoint recomputation.
-    Inputs use (eta, phi, log pT, ...); other features do not enter this term.
+    Features start with (eta, phi, log pT, log E). The ground cost is DeltaR/R;
+    log E and any later features do not enter it. Predicted transport masses
+    are proportional to sigmoid(mask_logits)*pT, truth masses to valid truth
+    pT. Log-space normalization avoids exp(log pT) overflow/underflow. There
+    are no PID costs or charge categories.
+
+    The default schedule is 20 updates at 25*blur, 20 at 5*blur, then n_iter
+    updates at blur, followed by differentiable marginal correction. This is
+    an entropic approximation, not an exact EMD or a debiased divergence.
+    unroll=True differentiates all updates without activation checkpointing.
+    Five consecutive updates are compiled together on CPU and CUDA. The default
+    solve retains all 90 updates (20 + 20 + 50) and their full gradients.
+    eps optionally overrides the minimum positive mass; by default the dtype's
+    smallest normal value is used. Empty events are excluded from the average,
+    preserving OmniLearned's existing reduction.
     """
     if x_hat.dim() != 3 or x.dim() != 3:
         raise ValueError("x_hat and x must be (B, *, F)")
-    if n_iter < 1:
-        raise ValueError("n_iter must be >= 1")
+    B, M, D = x_hat.shape
+    N = x.shape[1]
+    if x.shape[0] != B or x.shape[2] != D or D < 3:
+        raise ValueError(
+            "particle sets must share batch/feature dimensions and contain eta, phi, log pT"
+        )
+    if tuple(mask.shape) not in ((B, N), (B, N, 1)):
+        raise ValueError("mask must have shape (B, N) or (B, N, 1)")
+    if tuple(mask_logits.shape) not in ((B, M), (B, M, 1)):
+        raise ValueError("mask_logits must have shape (B, M) or (B, M, 1)")
+    if not math.isfinite(R) or R <= 0:
+        raise ValueError("R must be finite and positive")
+    if not math.isfinite(blur) or blur <= 0 or n_iter < 1 or int(n_iter) != n_iter:
+        raise ValueError(
+            "blur must be finite and positive and n_iter a positive integer"
+        )
+    if blur_start is not None and (not math.isfinite(blur_start) or blur_start <= 0):
+        raise ValueError("blur_start must be finite and positive")
+    if not math.isfinite(scaling) or not 0 < scaling <= 1:
+        raise ValueError("scaling must be in (0, 1]")
+    if eps is not None and (not math.isfinite(eps) or not 0 < eps < 1):
+        raise ValueError("eps must be a finite mass floor between zero and one")
+    valid = mask.reshape(B, N).bool()
+    nonempty = valid.any(dim=1)
+    if not nonempty.any():
+        return x_hat.sum() * 0.0 + mask_logits.sum() * 0.0
+    if M == 0:
+        raise ValueError("angular transport needs predicted slots for nonempty targets")
 
-    MIN_MASS = 1e-12
-    NEG = -1e9  # log-space "zero"; safe in fp32, do not use this loss in fp16
+    with torch.autocast(device_type=x_hat.device.type, enabled=False):
+        dtype = torch.float64 if x_hat.dtype == torch.float64 else torch.float32
+        pred = x_hat[nonempty].to(dtype)
+        valid = valid[nonempty]
+        truth = x[nonempty].to(dtype)
+        truth = torch.where(valid[..., None], truth, 0.0)
+        logits = mask_logits.reshape(B, M)[nonempty].to(dtype)
+        tiny = torch.finfo(dtype).tiny
+        floor = tiny if eps is None else max(tiny, eps)
 
-    mask = mask.squeeze(-1).to(x.dtype)  # (B, N)
+        a = (pred[..., 2] + F.logsigmoid(logits)).softmax(dim=1).clamp_min(floor)
+        b = truth[..., 2].masked_fill(~valid, -torch.inf).softmax(dim=1)
+        b = b.clamp_min(floor).masked_fill(~valid, 0.0)
+        a = a / a.sum(dim=1, keepdim=True)
+        b = b / b.sum(dim=1, keepdim=True)
+        log_a = a.log()
+        log_b = b.clamp_min(tiny).log().masked_fill(~valid, -torch.inf)
 
-    valid_jet = mask.sum(dim=1) > 0  # (B,)
-    mask_eff = torch.where(valid_jet.unsqueeze(1), mask, torch.ones_like(mask))
+        d_eta = pred[:, :, None, 0] - truth[:, None, :, 0]
+        d_phi = pred[:, :, None, 1] - truth[:, None, :, 1]
+        if wrap_phi:
+            d_phi = torch.remainder(d_phi + math.pi, 2.0 * math.pi) - math.pi
+        # Unlike sqrt(distance**2), vector_norm has a finite zero subgradient.
+        C = torch.linalg.vector_norm(torch.stack((d_eta, d_phi), dim=-1), dim=-1) / R
+        return _transport_cost(
+            C,
+            log_a,
+            log_b,
+            torch.ones(len(pred), dtype=torch.bool, device=pred.device),
+            blur,
+            blur_start,
+            int(n_iter),
+            scaling,
+            unroll,
+        )
 
-    p_hat = torch.sigmoid(mask_logits)  # (B, M)
 
-    eta = torch.where(mask.bool(), x[..., 0], 0.0)
-    phi = torch.where(mask.bool(), x[..., 1], 0.0)
-    eta_hat, phi_hat = x_hat[..., 0], x_hat[..., 1]
+def hungarian_loss(x_hat, x, mask, mask_logits, wrap_phi=True):
+    """Return Hungarian-matched feature MSE and binary slot-presence targets.
 
-    log_pt = torch.where(
-        mask.bool(), x[..., 2], 0.0
-    )  # padded -> exp(0) = 1, killed by mask_eff below
-    w = log_pt.exp() * mask_eff  # (B, N)
-    w_hat = x_hat[..., 2].exp() * p_hat  # (B, M)
+    Inputs follow the other reconstruction losses: predicted features (B, M, D),
+    truth features (B, N, D), truth mask (B, N) or (B, N, 1), and presence logits
+    (B, M) or (B, M, 1). Matching includes -log(presence probability), computed
+    stably as softplus(-mask_logits) with unit weight.
 
-    def _normalize(v, support):
-        tot = v.sum(dim=1, keepdim=True)
-        degenerate = tot <= MIN_MASS
-        n_sup = support.sum(dim=1, keepdim=True).clamp_min(1.0)
-        uniform = support / n_sup
-        return torch.where(degenerate, uniform, v / tot.clamp_min(MIN_MASS))
+    Each valid truth particle is assigned to one distinct predicted slot using
+    detached feature MSE plus the presence cost. CUDA inputs use the exact GPU
+    Hungarian solver; CPU inputs use SciPy. Equally weighted feature errors are
+    recomputed on the original device with gradients. The presence cost only
+    selects assignments; it is not added to the returned MSE. Positive targets mark exactly
+    the assigned slots; the caller trains presence with BCE over every slot.
 
-    a = _normalize(w_hat, torch.ones_like(w_hat))  # (B, M)
-    b = _normalize(w, mask_eff)  # (B, N)
+    MSE is averaged over matched particles/features and then nonempty events,
+    as in the replaced sliced-Wasserstein term. Empty events have all-zero
+    presence targets; an entirely empty batch has a graph-connected zero MSE.
+    Too few predicted slots raises instead of silently omitting truth particles.
 
-    d_eta = eta_hat.unsqueeze(2) - eta.unsqueeze(1)  # (B, M, N)
-    d_phi = phi_hat.unsqueeze(2) - phi.unsqueeze(1)  # (B, M, N)
+    Features are eta, phi, log pT, log E (and any other continuous features).
+    Phi residuals are wrapped to [-pi, pi) by default, as in OmniHEP. Set
+    wrap_phi=False explicitly for generic nonangular features. MSE retains its
+    normalization by the number of continuous features, normally four.
+    No PID prediction, particle-type cost or charge partition is introduced.
+    """
+    if x_hat.ndim != 3 or x.ndim != 3:
+        raise ValueError("x_hat and x must be (B, *, D)")
+    B, M, D = x_hat.shape
+    if x.shape[0] != B or x.shape[2] != D or D == 0:
+        raise ValueError("x_hat and x must have matching batch and feature dimensions")
+    if wrap_phi and D < 2:
+        raise ValueError("wrap_phi requires feature 1 to contain phi")
+    N = x.shape[1]
+    if tuple(mask.shape) not in ((B, N), (B, N, 1)):
+        raise ValueError("mask must have shape (B, N) or (B, N, 1)")
+    if tuple(mask_logits.shape) not in ((B, M), (B, M, 1)):
+        raise ValueError("mask_logits must have shape (B, M) or (B, M, 1)")
+    valid = mask.reshape(B, N).bool()
+
+    with torch.autocast(device_type=x_hat.device.type, enabled=False):
+        dtype = torch.float64 if x_hat.dtype == torch.float64 else torch.float32
+        pred, truth = x_hat.to(dtype), x.to(dtype)
+        logits = mask_logits.reshape(B, M).to(dtype)
+        backend = _hungarian_loss_gpu if pred.is_cuda else _hungarian_loss_cpu
+        return backend(pred, truth, valid, logits, wrap_phi)
+
+
+def _feature_mse(pred, target, wrap_phi):
+    """Equal feature weights, with the existing optional periodic phi residual."""
+    delta = pred - target
     if wrap_phi:
-        d_phi = torch.remainder(d_phi + math.pi, 2.0 * math.pi) - math.pi
-    C = torch.sqrt((d_eta * d_eta + d_phi * d_phi) / (R * R) + 1e-12)  # (B,M,N)
+        phi = torch.remainder(delta[..., 1:2] + math.pi, 2 * math.pi) - math.pi
+        delta = torch.cat((delta[..., :1], phi, delta[..., 2:]), dim=-1)
+    return delta.square().mean(dim=-1)
 
-    log_a = torch.log(a + eps)
-    log_b = torch.log(b + eps).masked_fill(mask_eff == 0, NEG)
 
-    return _transport_cost(
-        C, log_a, log_b, valid_jet, blur, blur_start, n_iter, scaling, unroll
+def _hungarian_loss_cpu(pred, truth, valid, logits, wrap_phi):
+    """Preserve the existing centered, transposed SciPy assignment."""
+    B, M, _ = pred.shape
+    presence_target = pred.new_zeros((B, M))
+    event_losses = []
+    for b in range(B):
+        target = truth[b, valid[b]]
+        if len(target) > M:
+            raise ValueError(
+                "num_part must accommodate every real particle in encoder mode: "
+                f"event {b} has {len(target)} valid truth particles but {M} slots"
+            )
+        if len(target) == 0:
+            continue
+        with torch.no_grad():
+            cost = _feature_mse(pred[b, :, None, :], target[None, :, :], wrap_phi)
+            cost = cost + F.softplus(-logits[b])[:, None]
+            # Every truth column is assigned once: subtracting its minimum
+            # and transposing preserve the rectangular assignment objective.
+            assignment_cost = cost.cpu().numpy().astype("float64")
+            assignment_cost -= assignment_cost.min(axis=0, keepdims=True)
+            cols, rows = linear_sum_assignment(assignment_cost.T.copy())
+            rows = torch.as_tensor(rows, device=pred.device, dtype=torch.long)
+            cols = torch.as_tensor(cols, device=pred.device, dtype=torch.long)
+            presence_target[b, rows] = 1.0
+        event_losses.append(_feature_mse(pred[b, rows], target[cols], wrap_phi).mean())
+
+    mse = torch.stack(event_losses).mean() if event_losses else pred.sum() * 0.0
+    return mse, presence_target
+
+
+@torch.no_grad()
+def _gpu_matching_cost(pred, truth, valid, logits, wrap_phi):
+    """Build kinematic MSE + presence cost without a full 4D feature tensor."""
+    batch, slots, features = pred.shape
+    rows = truth.shape[1]
+    cost = pred.new_empty((batch, rows, slots))
+    presence = F.softplus(-logits)[:, None, :]
+    # Limit each temporary broadcast feature tensor to approximately 32 MiB.
+    chunk = max(
+        1,
+        min(
+            32,
+            (32 * 1024 * 1024)
+            // max(1, batch * slots * features * pred.element_size()),
+        ),
     )
+    for start in range(0, rows, chunk):
+        end = min(rows, start + chunk)
+        target = torch.where(valid[:, start:end, None], truth[:, start:end], 0.0)
+        cost[:, start:end] = (
+            _feature_mse(pred[:, None], target[:, :, None], wrap_phi) + presence
+        )
+    return cost
+
+
+def _hungarian_loss_gpu(pred, truth, valid, logits, wrap_phi):
+    """GPU matching and gradients, retaining the nonempty-event reduction.
+
+    Costs, masks, assignments and presence targets stay on the GPU. Process
+    at most 128 MiB of dense costs at once, except if one event exceeds that.
+    No value-dependent host branching or particle-index downloads are needed.
+    """
+    batch, slots, features = pred.shape
+    rows = truth.shape[1]
+    presence_target = pred.new_zeros((batch, slots))
+    if not batch or not rows:
+        return pred.sum() * 0.0, presence_target
+    if not slots:
+        torch._assert_async(
+            ~valid.any(), "Hungarian matching needs slots for valid truth particles"
+        )
+        return pred.sum() * 0.0, presence_target
+    events_per_chunk = max(
+        1, (128 * 1024 * 1024) // max(1, rows * slots * pred.element_size())
+    )
+    assignments = []
+    with torch.no_grad():
+        for start in range(0, batch, events_per_chunk):
+            end = min(batch, start + events_per_chunk)
+            cost = _gpu_matching_cost(
+                pred[start:end],
+                truth[start:end],
+                valid[start:end],
+                logits[start:end],
+                wrap_phi,
+            )
+            with torch.profiler.record_function("loss/hungarian_assignment_CUDA"):
+                assignments.append(gpu_linear_sum_assignment(cost, valid[start:end]))
+            del cost
+        indices = torch.cat(assignments).clamp_min(0)
+        presence_target.scatter_add_(1, indices, valid.to(pred.dtype))
+
+    matched = pred.gather(1, indices[..., None].expand(-1, -1, features))
+    # Sanitize padded rows before residuals, including nonfinite truth padding.
+    matched = torch.where(valid[..., None], matched, 0.0)
+    target = torch.where(valid[..., None], truth, 0.0)
+    per_truth = _feature_mse(matched, target, wrap_phi)
+    counts = valid.sum(dim=1)
+    per_event = per_truth.sum(dim=1) / counts.clamp_min(1)
+    return per_event.sum() / (counts > 0).sum().clamp_min(1), presence_target
 
 
 def sliced_wasserstein_loss(
@@ -280,71 +549,83 @@ def sliced_wasserstein_loss(
         return (cdf_difference.abs() * interval_widths).sum(dim=1).mean()
 
 
+def _sinkhorn_update(kernel, log_a, log_b, v):
+    u = log_a - torch.logsumexp(kernel + v[:, None, :], dim=2)
+    v = log_b - torch.logsumexp(kernel + u[:, :, None], dim=1)
+    return u, v
+
+
+def _sinkhorn_five_updates(kernel, log_a, log_b, v):
+    """The same five ordered log-Sinkhorn updates, compiled as one block."""
+    for _ in range(5):
+        u, v = _sinkhorn_update(kernel, log_a, log_b, v)
+    return u, v
+
+
+_compiled_sinkhorn_five_updates = torch.compile(
+    _sinkhorn_five_updates,
+    fullgraph=True,
+    dynamic=True,
+    options={"compile_threads": 1},
+)
+
+
+def _sinkhorn_plan(C, log_a, log_b, blur, blur_start, n_iter, scaling, unroll):
+    """90 updates by default, grouped in fives, with no checkpoint recomputation.
+
+    The schedule, log-domain normalization and differentiable marginal
+    correction match the reference. Compilation applies on CPU and CUDA;
+    it changes execution, not the transport objective or iteration count.
+    """
+    start = 25.0 * blur if blur_start is None else max(blur, float(blur_start))
+    schedule = ((start, 20), (max(blur, start * scaling), 20), (blur, n_iter))
+    v = torch.zeros_like(log_b).masked_fill(~torch.isfinite(log_b), -torch.inf)
+
+    def solve(cost, la, lb, initial_v):
+        v = initial_v
+        previous = start
+        for temperature, steps in schedule:
+            v = v * (previous / temperature)
+            kernel = -cost / temperature
+            blocks, remainder = divmod(steps, 5)
+            for _ in range(blocks):
+                u, v = _compiled_sinkhorn_five_updates(kernel, la, lb, v)
+            # Preserve custom n_iter values that are not multiples of five.
+            for _ in range(remainder):
+                u, v = _sinkhorn_update(kernel, la, lb, v)
+            previous = temperature
+        return u, v
+
+    if unroll:
+        u, v = solve(C, log_a, log_b, v)
+    else:
+        # Retain the previous explicit approximate-gradient opt-in. Training
+        # uses the default unroll=True and differentiates every update.
+        with torch.no_grad():
+            _, v = solve(C, log_a, log_b, v)
+        u, v = _sinkhorn_update(-C / blur, log_a, log_b, v.detach())
+
+    plan = torch.exp(-C / blur + u[:, :, None] + v[:, None, :])
+    a, b = log_a.exp(), log_b.exp()
+    tiny = torch.finfo(C.dtype).tiny
+    plan = plan * (a / plan.sum(2).clamp_min(tiny)).clamp_max(1.0)[:, :, None]
+    plan = plan * (b / plan.sum(1).clamp_min(tiny)).clamp_max(1.0)[:, None, :]
+    residual_a = (a - plan.sum(2)).clamp_min(0.0)
+    residual_b = (b - plan.sum(1)).clamp_min(0.0)
+    residual_mass = residual_a.sum(1).clamp_min(torch.finfo(C.dtype).eps)
+    return (
+        plan
+        + residual_a[:, :, None] * residual_b[:, None, :] / residual_mass[:, None, None]
+    )
+
+
 def _transport_cost(
     C, log_a, log_b, valid_jet, blur, blur_start, n_iter, scaling, unroll
 ):
-    """Shared annealed Sinkhorn solve; returns the transport part of the cost."""
-    eps_final = float(blur)
-    if blur_start is None:
-        with torch.no_grad():
-            cmax = C.max().item()
-        eps_start = max(eps_final, 0.5 * cmax)
-    else:
-        eps_start = max(eps_final, float(blur_start))
-
-    def make_schedule(n):
-        if eps_start <= eps_final or not (0.0 < scaling < 1.0):
-            return [eps_final] * n
-        n_anneal = math.ceil(math.log(eps_final / eps_start) / math.log(scaling))
-        n_anneal = max(1, min(int(n_anneal), n))
-        ratio = (eps_final / eps_start) ** (1.0 / n_anneal)
-        sched = [eps_start * ratio**k for k in range(1, n_anneal + 1)]
-        sched[-1] = eps_final  # exact, no float drift
-        return sched + [eps_final] * (n - n_anneal)
-
-    schedule = make_schedule(n_iter)
-
-    def softmin_rows(g_, reg):  # f_i = -reg * log sum_j b_j exp((g_j - C_ij)/reg)
-        return -reg * torch.logsumexp(
-            log_b.unsqueeze(1) + (g_.unsqueeze(1) - C) / reg, dim=2
-        )
-
-    def softmin_cols(f_, reg):  # g_j = -reg * log sum_i a_i exp((f_i - C_ij)/reg)
-        return -reg * torch.logsumexp(
-            log_a.unsqueeze(2) + (f_.unsqueeze(2) - C) / reg, dim=1
-        )
-
-    def solve(f_, g_):
-        for reg in schedule:
-            f_ = softmin_rows(g_, reg)  # Gauss-Seidel: g then fresh f
-            g_ = softmin_cols(f_, reg)
-        return f_, g_
-
-    f = torch.zeros_like(log_a)
-    g = torch.zeros_like(log_b)
-    reg = schedule[-1]
-
-    if unroll:
-        if torch.is_grad_enabled() and any(t.requires_grad for t in (C, log_a, log_b)):
-            f, g = checkpoint(solve, f, g, use_reentrant=False)
-        else:
-            f, g = solve(f, g)
-    else:
-        with torch.no_grad():
-            f, g = solve(f, g)
-        g_d = g.detach()
-        f = softmin_rows(g_d, reg)
-        g = softmin_cols(f, reg)
-
-    log_P = (
-        log_a.unsqueeze(2)
-        + log_b.unsqueeze(1)
-        + (f.unsqueeze(2) + g.unsqueeze(1) - C) / reg
-    )
-    cost = (log_P.exp() * C).sum(dim=(1, 2))  # (B,)
-
-    cost = torch.where(valid_jet, cost, torch.zeros_like(cost))
-    return cost.sum() / valid_jet.sum().clamp_min(1)
+    plan = _sinkhorn_plan(C, log_a, log_b, blur, blur_start, n_iter, scaling, unroll)
+    per_event = (plan * C).sum(dim=(1, 2))
+    per_event = torch.where(valid_jet, per_event, torch.zeros_like(per_event))
+    return per_event.sum() / valid_jet.sum().clamp_min(1)
 
 
 def shadow_copy(model):
@@ -416,6 +697,7 @@ def get_loss(
     clip_loss=None,
     logs=None,
     data_pid=None,
+    efp_scales=None,
 ):
     terms, zero = {}, outputs["x"].sum() * 0
 
@@ -485,32 +767,31 @@ def get_loss(
                 (err * mask.unsqueeze(-1)).sum((1, 2)) / mask.sum(1).clamp_min(1)
             ).mean()
     if outputs.get("x_hat") is not None:
-        counts = mask.sum(1)
         with torch.autocast(device_type=outputs["x"].device.type, enabled=False):
             args = (
                 outputs["x_hat"].float(),
                 outputs["x"].float(),
-                mask.unsqueeze(-1),
-                outputs["mask_logits"].float(),
+                outputs["mask"].reshape(*outputs["x"].shape[:2], 1),
+                outputs["mask_logits"].reshape(outputs["x_hat"].shape[:2]).float(),
             )
+            reconstruction_mse, presence_target = hungarian_loss(*args)
             reconstruction_emd = emd_loss(*args)
-            reconstruction_ot = sliced_wasserstein_loss(*args)
             reconstruction_mass = jet_mass_loss(*args)
-        reconstruction = reconstruction_emd + reconstruction_ot + reconstruction_mass
+            reconstruction_efp = jet_efp_loss(*args, scales=efp_scales)
+            reconstruction_presence = F.binary_cross_entropy_with_logits(
+                args[3].reshape_as(presence_target), presence_target
+            )
+        reconstruction_mass_efp = reconstruction_mass + reconstruction_efp
+        reconstruction = (
+            reconstruction_emd + reconstruction_mse + reconstruction_mass_efp
+        )
         if logs is not None:
             logs["loss_emd"] = reconstruction_emd.detach()
-            logs["loss_ot"] = reconstruction_ot.detach()
-        logits = outputs["mask_logits"]
-        if (counts > logits.shape[1]).any():
-            raise ValueError(
-                "num_part must accommodate every real particle in encoder mode"
-            )
-        target = (
-            torch.arange(logits.shape[1], device=logits.device)[None] < counts[:, None]
-        )
-        terms["loss_ae"] = reconstruction + F.binary_cross_entropy_with_logits(
-            logits, target.float()
-        )
+            # The legacy loss_ot key records Hungarian-matched feature MSE.
+            logs["loss_ot"] = reconstruction_mse.detach()
+            logs["loss_mass_efp"] = reconstruction_mass_efp.detach()
+            logs["loss_exist"] = reconstruction_presence.detach()
+        terms["loss_ae"] = reconstruction + reconstruction_presence
     if (
         use_clip
         and outputs.get("x_body") is not None

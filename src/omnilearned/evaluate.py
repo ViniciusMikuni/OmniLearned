@@ -3,7 +3,9 @@
 import json
 import zipfile
 from contextlib import ExitStack
+from itertools import groupby
 from pathlib import Path
+from tempfile import TemporaryFile
 
 import h5py
 import numpy as np
@@ -53,12 +55,58 @@ def copy_global(source, row, target):
         target["global"].attrs.update(source["global"].attrs)
 
 
+def copy_metadata(source, rows, target, fid, reserved):
+    """Copy all source datasets except data, independently of conditioning.
+
+    Event arrays follow prediction order. Non-event datasets are stored once
+    per input file under metadata/<file_id>/. Existing output names are skipped.
+    """
+
+    rows = np.asarray(rows, dtype=np.int64)
+    unique, inverse = np.unique(rows, return_inverse=True)
+    contiguous = len(unique) == unique[-1] - unique[0] + 1
+    selection = slice(int(unique[0]), int(unique[-1]) + 1) if contiguous else unique
+    ordered = np.array_equal(rows, unique)
+    event_count = len(source["data"])
+
+    def copy(name, dataset):
+        if (
+            not isinstance(dataset, h5py.Dataset)
+            or name == "data"
+            or name.split("/")[0] in reserved
+        ):
+            return
+        if dataset.ndim and len(dataset) == event_count:
+            key = name
+            new = key not in target
+            values = dataset[selection]
+            append(target, key, values if ordered else values[inverse])
+        else:
+            key = f"metadata/{fid}/{name}"
+            new = key not in target
+            if new:
+                target.create_dataset(key, data=dataset[()])
+        if new:
+            target[key].attrs.update(dataset.attrs)
+
+    source.visititems(copy)
+
+
 def export_npz(source, destination):
     with zipfile.ZipFile(
         destination, "w", compression=zipfile.ZIP_STORED, allowZip64=True
     ) as archive:
-        for name, array in source.items():
+
+        def write(name, array):
+            if not isinstance(array, h5py.Dataset):
+                return
             with archive.open(f"{name}.npy", "w", force_zip64=True) as target:
+                if array.dtype.hasobject:
+                    value = array[()]
+                    if h5py.check_string_dtype(array.dtype) is not None:
+                        value = np.asarray(array.asstr()[()], dtype=str)
+                    np.lib.format.write_array(target, value)
+                    return
                 np.lib.format.write_array_header_2_0(
                     target,
                     {
@@ -67,10 +115,15 @@ def export_npz(source, destination):
                         "shape": array.shape,
                     },
                 )
-                for start in range(0, len(array), 1024):
-                    target.write(
-                        np.ascontiguousarray(array[start : start + 1024]).tobytes()
-                    )
+                if not array.ndim:
+                    target.write(np.asarray(array[()]).tobytes())
+                else:
+                    for start in range(0, len(array), 1024):
+                        target.write(
+                            np.ascontiguousarray(array[start : start + 1024]).tobytes()
+                        )
+
+        source.visititems(write)
 
 
 def copied_fields(source, rows):
@@ -87,11 +140,27 @@ def load_for_evaluation(c, device, high_level=False):
         or Path(c["indir"] or ".") / get_checkpoint_name(c["save_tag"])
     )
     saved = torch.load(file, map_location="cpu", weights_only=False)
-    architecture = (
-        "size num_feat num_part num_tokens interaction local_interaction num_coord K "
-        "interaction_type conditional num_cond use_pid pid_idx pid_dim use_add "
-        "num_add num_classes num_gen_classes qk_norm"
-    ).split()
+    architecture = [
+        "size",
+        "num_feat",
+        "num_part",
+        "num_tokens",
+        "interaction",
+        "local_interaction",
+        "num_coord",
+        "K",
+        "interaction_type",
+        "conditional",
+        "num_cond",
+        "use_pid",
+        "pid_idx",
+        "pid_dim",
+        "use_add",
+        "num_add",
+        "num_classes",
+        "num_gen_classes",
+        "qk_norm",
+    ]
     model_config = dict(c)
     input_layout = {"use_pid", "pid_idx", "use_add", "num_add"}
 
@@ -167,7 +236,7 @@ def run(**c):
     if sbi and mode != "generator":
         raise ValueError("SBI requires generator mode")
     model = load_for_evaluation(c, device)
-    loader = make_loader(c, "test", rank, size)
+    loader = make_loader(c, "val", rank, size)
     outdir = Path(c["outdir"] or ".")
     outdir.mkdir(parents=True, exist_ok=True)
     stem = f"outputs_{c['save_tag']}_{c['dataset']}_{rank}"
@@ -191,7 +260,8 @@ def run(**c):
                 mininterval=1.0,
             ):
                 if tabular and spool is None:
-                    spool = stack.enter_context(h5py.File(outdir / f"{stem}.h5", "w"))
+                    temporary = stack.enter_context(TemporaryFile(dir=outdir))
+                    spool = stack.enter_context(h5py.File(temporary, "w"))
                 batch = to_device(raw, device)
                 dense = dense_batch(batch)
                 kwargs = model_inputs(dense)
@@ -297,8 +367,23 @@ def run(**c):
                     for name, value in results.items():
                         append(spool, name, value)
                     # Output metadata is independent of model conditioning.
-                    for fid, row in rows:
-                        copy_global(loader.dataset._get_file(fid), row, spool)
+                    for fid, group in groupby(rows, key=lambda item: item[0]):
+                        copy_metadata(
+                            loader.dataset._get_file(fid),
+                            [row for _, row in group],
+                            spool,
+                            fid,
+                            reserved={
+                                "prediction",
+                                "event_prediction",
+                                "pid",
+                                "lengths",
+                                "file_id",
+                                "row_id",
+                                "source",
+                                "metadata",
+                            },
+                        )
                     continue
                 for i, (fid, row) in enumerate(rows):
                     source = loader.dataset._get_file(fid)
@@ -332,6 +417,13 @@ def run(**c):
                             target[name].attrs.update(source[name].attrs)
             if spool is not None and "prediction" in spool:
                 export_npz(spool, outdir / f"{stem}.npz")
+        # Keep the store-owning rank alive until every rank has saved its output.
+        # Only synchronize successful runs; a barrier in finally can hide errors.
+        if dist.is_initialized():
+            if dist.get_backend() == "nccl":
+                dist.barrier(device_ids=[local])
+            else:
+                dist.barrier()
         print(f"Evaluation complete: {outdir}")
     finally:
         loader.dataset.close()

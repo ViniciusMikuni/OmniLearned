@@ -25,6 +25,7 @@ from omnilearned.utils import (
     get_checkpoint_name,
     get_loss,
     get_param_groups,
+    jet_efps,
     shadow_copy,
 )
 
@@ -64,12 +65,60 @@ def batch_loss(model, batch, c, high_level, logs):
         use_event_loss=c.get("use_event_loss", False),
         use_clip=c.get("use_clip", False),
         logs=logs,
+        efp_scales=c.get("efp_scales"),
         data_pid=(
             dense_batch(batch)["data_pid"]
             if batch.get("data_pid") is not None
             else None
         ),
     )
+
+
+@torch.no_grad()
+def estimate_efp_scales(loader, device, max_events=4096):
+    """Fixed population standard deviations from training data only.
+
+    Each rank contributes disjoint events, up to max_events in total. Restore
+    the RNG state so calibration does not change the training random stream.
+    """
+    distributed = dist.is_initialized()
+    size = dist.get_world_size() if distributed else 1
+    rank = dist.get_rank() if distributed else 0
+    quota = max_events // size + int(rank < max_events % size)
+    moments = torch.zeros(9, device=device, dtype=torch.float64)
+    state = checkpoint.rng_state()
+    try:
+        if quota:
+            seen = 0
+            for batch in loader:
+                dense = dense_batch(batch)
+                take = min(len(dense["y"]), quota - seen)
+                x = dense["X"][:take].to(device=device, dtype=torch.float32)
+                mask = (
+                    dense["mask"][:take].to(device).reshape(x.shape[:2]).bool()
+                    if dense.get("mask") is not None
+                    else x[..., 2] != 0
+                )
+                values = jet_efps(x, mask=mask)[mask.any(-1)].double()
+                moments[:4] += values.sum(0)
+                moments[4:8] += values.square().sum(0)
+                moments[8] += len(values)
+                seen += take
+                if seen >= quota:
+                    break
+    finally:
+        checkpoint.restore_rng(state)
+    if distributed:
+        dist.all_reduce(moments)
+    if moments[8] < 1:
+        raise ValueError("EFP calibration needs at least one nonempty training jet")
+    mean = moments[:4] / moments[8]
+    variance = moments[4:8] / moments[8] - mean.square()
+    # Avoid enormous inverse scales for constant or nearly constant samples.
+    scales = variance.clamp_min(0).sqrt().clamp_min(1e-3)
+    if not torch.isfinite(scales).all():
+        raise ValueError("Non-finite training EFPs while estimating loss scales")
+    return scales.tolist(), int(moments[8])
 
 
 def pass_epoch(
@@ -95,6 +144,14 @@ def pass_epoch(
         optimizer.zero_grad(set_to_none=True)
     precision = c.get("precision", "fp32")
     dtype = torch.bfloat16 if precision == "bf16" else torch.float16
+    if c.get("efp_scales") is not None:
+        # Transfer the four constants once per pass, not once per batch.
+        c = {
+            **c,
+            "efp_scales": torch.as_tensor(
+                c["efp_scales"], device=device, dtype=torch.float32
+            ),
+        }
     iterator = iter(loader)
     for index in range(steps):
         try:
@@ -156,8 +213,10 @@ def pass_epoch(
         "loss_gen",
         "loss_clip",
         "loss_ae",
-        "loss_emd",
         "loss_ot",
+        "loss_emd",
+        "loss_mass_efp",
+        "loss_exist",
     ]
     values = torch.tensor(
         [totals.get(k, 0.0) for k in keys] + [n_events],
@@ -200,29 +259,77 @@ def run(high_level=False, **c):
     best_path = outdir / get_checkpoint_name(c["save_tag"])
     latest_path = best_path.with_name(best_path.stem + "_latest.pth")
     resume = None
-    if c.get("resuming") and c.get("fine_tune"):
-        raise ValueError("resuming and fine_tune are mutually exclusive")
-    if c.get("resuming") or c.get("fine_tune"):
+    resuming = bool(c.get("resuming"))
+    # Fine-tuning describes the run; resuming continues that run without
+    # loading the original pretrained model or resetting its output layers.
+    starting_finetune = bool(c.get("fine_tune")) and not resuming
+    if resuming or starting_finetune:
         path = (
             latest_path
-            if c.get("resuming")
+            if resuming
             else Path(c["pretrain_path"])
             if c.get("pretrain_path")
             else outdir / get_checkpoint_name(c["pretrain_tag"])
         )
-        if c.get("fine_tune"):
+        if starting_finetune:
             if c.get("pretrain_path") and not path.is_file():
                 raise FileNotFoundError(f"Pretrained checkpoint not found: {path}")
             checkpoint.fetch_pretrained(path)
-        if not path.exists() and c.get("resuming"):
+        if not path.exists() and resuming:
             path = best_path
+        if resuming and not path.is_file():
+            raise FileNotFoundError(
+                f"Resume checkpoint not found: {latest_path} or {best_path}"
+            )
         resume = torch.load(path, map_location="cpu", weights_only=False)
+        if resuming:
+            # Recreate the saved trainable set and parameter-group ordering
+            # before loading optimizer state. CLI defaults must not turn a
+            # frozen fine-tune into an unfrozen run or collapse its LR groups.
+            saved_config = resume.get("config", {})
+            for key in (
+                "fine_tune",
+                "freeze",
+                "lr_factor",
+                "lr",
+                "wd",
+                "optim",
+                "b1",
+                "b2",
+                "sched",
+                "warmup_epoch",
+                "efp_scales",
+                "efp_scale_events",
+            ):
+                if key in saved_config:
+                    c[key] = saved_config[key]
         checkpoint.load_weights(
             model,
             resume,
-            fine_tune=c.get("fine_tune", False),
+            fine_tune=starting_finetune,
             checkpoint_path=path,
         )
+    if not high_level and c.get("mode") in ("encoder", "pretrain_decoder"):
+        if c.get("efp_scales") is None:
+            if rank == 0:
+                print("Estimating fixed EFP loss scales from training jets", flush=True)
+            c["efp_scales"], c["efp_scale_events"] = estimate_efp_scales(
+                train_loader, device
+            )
+        scales = torch.as_tensor(c["efp_scales"], dtype=torch.float64)
+        if (
+            scales.shape != (4,)
+            or not torch.isfinite(scales).all()
+            or (scales <= 0).any()
+        ):
+            raise ValueError(
+                "Checkpoint EFP scales must contain four finite positive values"
+            )
+        if rank == 0:
+            print(
+                f"Fixed EFP loss scales (edge, path2, star3, path3): {c['efp_scales']}",
+                flush=True,
+            )
     groups = get_param_groups(
         model,
         c["wd"],
@@ -274,7 +381,7 @@ def run(high_level=False, **c):
     scaler = torch.amp.GradScaler(device.type, enabled=c.get("precision") == "fp16")
     ema = shadow_copy(model) if c.get("ema", True) else None
     start, best, step = 0, math.inf, 0
-    if resume is not None and c.get("resuming"):
+    if resume is not None and resuming:
         optimizer.load_state_dict(resume["optimizer"])
         scheduler.load_state_dict(resume["sched"])
         if resume.get("scaler"):
@@ -290,6 +397,12 @@ def run(high_level=False, **c):
             if len(resume["rng_by_rank"]) != size:
                 raise ValueError("Exact resume requires the same world size")
             checkpoint.restore_rng(resume["rng_by_rank"][rank])
+        if rank == 0:
+            print(
+                f"Resuming checkpoint {path} at epoch {start}, step {step}; "
+                "restored model and training state without resetting output layers",
+                flush=True,
+            )
     # All ranks participate; sampler sizes can differ for validation.
     counts = torch.tensor(
         [len(train_loader.rank_sampler), len(val_loader.rank_sampler)],
@@ -371,8 +484,9 @@ def run(high_level=False, **c):
                     states,
                     step,
                 )
-            history["train_loss"].append(train_logs["loss"])
-            history["val_loss"].append(val_logs["loss"])
+            for label, logs in (("train", train_logs), ("val", val_logs)):
+                for key, value in logs.items():
+                    history.setdefault(f"{label}_{key}", []).append(value)
             print(
                 f"Epoch [{epoch + 1}/{c['epoch']}] "
                 f"Loss: {train_logs['loss']:.4f}, "
@@ -408,8 +522,10 @@ def run(high_level=False, **c):
                 print(
                     f"AE Loss: {train_logs['loss_ae']:.4f}, "
                     f"AE Val Loss: {val_logs['loss_ae']:.4f} | "
+                    f"Hungarian MSE: {train_logs['loss_ot']:.4f} / {val_logs['loss_ot']:.4f} | "
                     f"EMD: {train_logs['loss_emd']:.4f} / {val_logs['loss_emd']:.4f} | "
-                    f"OT: {train_logs['loss_ot']:.4f} / {val_logs['loss_ot']:.4f}"
+                    f"Mass + EFP: {train_logs['loss_mass_efp']:.4f} / {val_logs['loss_mass_efp']:.4f} | "
+                    f"Existence: {train_logs['loss_exist']:.4f} / {val_logs['loss_exist']:.4f}"
                 )
             print(
                 f"Time taken for epoch {epoch + 1}: {time.time() - start_time:.2f} sec",
@@ -443,7 +559,10 @@ def run(high_level=False, **c):
         file = outdir / f"training_{c['save_tag']}.json"
         if c.get("resuming") and file.exists():
             old = json.loads(file.read_text())
-            history = {k: old[k][:start] + v for k, v in history.items()}
+            history = {
+                k: (old.get(k, []) + [None] * start)[:start] + v
+                for k, v in history.items()
+            }
         file.write_text(json.dumps(history, indent=2))
         if tracker:
             tracker.finish()
