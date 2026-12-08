@@ -371,7 +371,7 @@ def run(**c):
     if sbi and mode != "generator":
         raise ValueError("SBI requires generator mode")
     model = load_for_evaluation(c, device)
-    loader = make_loader(c, "train", rank, size)
+    loader = make_loader(c, "test", rank, size)
     outdir = Path(c["outdir"] or ".")
     outdir.mkdir(parents=True, exist_ok=True)
     stem = f"outputs_{c['save_tag']}_{c['dataset']}_{rank}"
