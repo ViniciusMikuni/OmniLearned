@@ -4,7 +4,8 @@ import torch.nn.functional as F
 from torch import nn
 
 from omnilearned.attention import Attention
-from omnilearned.neighbors import knn
+from omnilearned.interaction import _lhc_features, lhc_interaction_bias
+from omnilearned.neighbors import knn, wrapped_delta_phi
 
 
 class DynamicTanh(nn.Module):
@@ -18,11 +19,13 @@ class DynamicTanh(nn.Module):
         self.weight = nn.Parameter(torch.ones(normalized_shape))
 
     def forward(self, x):
-        x = torch.tanh(self.alpha * x)
+        # Keep master parameters in FP32, but do not promote AMP activations.
+        x = torch.tanh(self.alpha.to(x.dtype) * x)
+        weight = self.weight.to(x.dtype)
         if self.channels_last:
-            x = x * self.weight
+            x = x * weight
         else:
-            x = x * self.weight[:, None, None]
+            x = x * weight[:, None, None]
         return x
 
     def extra_repr(self):
@@ -45,9 +48,11 @@ class NoScaleDropout(nn.Module):
             mask_shape = (x.shape[0] if offsets is None else len(offsets) - 1,) + (
                 1,
             ) * (x.ndim - 1)
-            mask = torch.empty(mask_shape, device=x.device).bernoulli_(1 - self.rate)
+            mask = torch.empty(mask_shape, device=x.device, dtype=x.dtype).bernoulli_(1 - self.rate)
             if offsets is not None:
-                mask = torch.repeat_interleave(mask, offsets[1:] - offsets[:-1], dim=0)
+                mask = torch.repeat_interleave(
+                    mask, offsets[1:] - offsets[:-1], dim=0, output_size=x.shape[0]
+                )
             return x * mask
 
 
@@ -69,7 +74,7 @@ def get_mass(xi, xj, mask, is_log=False):
 
 def get_dr(xi, xj, mask, is_log=True):
     d_eta = xi[:, :, :, 0] - xj[:, :, :, 0]
-    d_phi = xi[:, :, :, 1] - xj[:, :, :, 1]
+    d_phi = wrapped_delta_phi(xi[:, :, :, 1], xj[:, :, :, 1])
     dr2 = d_eta.square() + d_phi.square()
 
     if is_log:
@@ -305,6 +310,14 @@ class InteractionBlock(nn.Module):
         )
 
     def forward(self, x, mask, indices=None):
+        # LHC features are symmetric. Keep directional astronomy/OT features
+        # and independently sampled MLP dropout on their original dense path.
+        stochastic_mlp = self.training and isinstance(self.mlp.drop, nn.Dropout) and self.mlp.drop.p > 0
+        if self.int_type == "lhc" and not stochastic_mlp:
+            out = lhc_interaction_bias(x, mask, self.mlp)
+            out = self.feature_drop(out)
+            return out.flatten(0, 1)
+
         B, M, C = x.shape
         xi = x.unsqueeze(2).expand(-1, -1, x.shape[1], -1)
         xj = x.unsqueeze(1).expand(-1, x.shape[1], -1, -1)
@@ -333,7 +346,7 @@ class InteractionBlock(nn.Module):
 
         out = self.mlp(x_int)
         # mask again
-        out = out * mask_event
+        out = out * mask_event.to(out.dtype)
         out = self.feature_drop(out)
 
         # reshape to [B*H, M, M]
@@ -403,68 +416,101 @@ class LocalEmbeddingBlock(nn.Module):
 
     def forward(self, points, features, mask, indices=None):
         batch_size, num_points, num_dims = features.shape
+        mask = mask.reshape(batch_size, num_points, 1).bool()
         if indices is None:
-            indices, neighbor_valid = knn(points, mask, self.K)
+            indices, neighbor_valid = knn(
+                points, mask, self.K, periodic_phi=self.int_type == "lhc"
+            )
         else:
             neighbor_valid = mask.reshape(batch_size * num_points, 1)[indices].reshape(
                 batch_size, num_points, self.K, 1
-            ) & mask.unsqueeze(2)
-
-        neighbors = features.view(batch_size * num_points, -1)[indices, :]
-        neighbors = neighbors.view(batch_size, num_points, self.K, num_dims)
-
-        mask_neighbors = neighbor_valid
-
-        knn_fts_center = features.unsqueeze(2).expand_as(neighbors)
-        local_features = knn_fts_center - neighbors
-
-        if self.local_int:
-            # Add the information of the interaction matrix
-            if self.int_type == "lhc":
-                x_int = torch.cat(
-                    [
-                        get_mass(
-                            knn_fts_center, neighbors, mask_neighbors, is_log=True
-                        ),
-                        get_dr(knn_fts_center, neighbors, mask_neighbors, is_log=True),
-                        get_kt(knn_fts_center, neighbors, mask_neighbors, is_log=True),
-                    ],
-                    -1,
-                )
-            elif self.int_type == "astro" or self.int_type == "ot":
-                x_int = torch.cat(
-                    [
-                        get_d3(knn_fts_center, neighbors, mask_neighbors, is_log=True),
-                        get_dot(knn_fts_center, neighbors, mask_neighbors, is_log=True),
-                        get_dot_diff(
-                            knn_fts_center, neighbors, mask_neighbors, is_log=True
-                        ),
-                    ],
-                    -1,
-                )
-
-            local_features = (
-                torch.cat(
-                    [local_features, x_int],
-                    -1,
-                )
-                * mask_neighbors
             )
+            # knn uses the center index as a placeholder for missing neighbors.
+            center_index = torch.arange(batch_size * num_points, device=features.device)
+            neighbor_valid &= (indices.reshape(batch_size, num_points, self.K, 1)
+                               != center_index.reshape(batch_size, num_points, 1, 1))
+            neighbor_valid &= mask.unsqueeze(2)
 
-        mask_neighbors = mask_neighbors.view(batch_size * num_points, self.K, 1)
-        local_features = local_features.view(batch_size * num_points, self.K, -1)
+        # Gather only live neighborhoods. Padded centers never acquire a K x D
+        # representation, and singleton events have a zero local contribution.
+        local_masks = neighbor_valid.reshape(batch_size * num_points, self.K, 1)
+        centers = local_masks.any(1).squeeze(-1).nonzero(as_tuple=True)[0]
+        flat_features = features.masked_fill(~mask, 0).reshape(-1, num_dims)
+        if centers.numel() == 0:
+            dtype = (torch.get_autocast_dtype(features.device.type)
+                     if torch.is_autocast_enabled(features.device.type) else features.dtype)
+            output = features.new_zeros(
+                (batch_size, num_points, self.mlp.fc2.out_features), dtype=dtype
+            )
+            # Keep empty batches connected to every parameter under DDP.
+            zero = flat_features.sum() * 0
+            for parameter in self.parameters():
+                zero = zero + parameter.reshape(-1)[0] * 0
+            return output + zero.to(dtype), indices
 
-        centers = mask.reshape(-1).bool()
-        local_mask = mask_neighbors[centers]
-        x_real = self.mlp(local_features[centers]) * local_mask
+        local_mask = local_masks[centers]
+        neighbor_indices = indices.reshape(batch_size * num_points, self.K)[centers]
+        neighbors = flat_features[neighbor_indices]
+        center_features = flat_features[centers, None].expand_as(neighbors)
+        local_features = center_features - neighbors
+        if self.int_type == "lhc":
+            # Eta and all other feature differences stay linear. Only phi wraps.
+            local_features = torch.cat((
+                local_features[..., :1],
+                wrapped_delta_phi(center_features[..., 1:2], neighbors[..., 1:2]),
+                local_features[..., 2:],
+            ), -1)
+        if self.local_int:
+            if self.int_type == "lhc":
+                # Same log(m^2), log(deltaR), log(kT) features as the global
+                # bias, with finite derivatives also at coincident points.
+                x_int = _lhc_features(center_features, neighbors)
+            elif self.int_type in ("astro", "ot"):
+                left, right, live = (value.unsqueeze(0) for value in
+                                     (center_features, neighbors, local_mask))
+                x_int = torch.cat((get_d3(left, right, live),
+                                   get_dot(left, right, live),
+                                   get_dot_diff(left, right, live)), -1).squeeze(0)
+            else:
+                raise ValueError(f"Unknown local interaction type: {self.int_type}")
+            local_features = torch.cat((local_features, x_int), -1)
+        local_features = local_features.masked_fill(~local_mask, 0)
+        x_real = self.mlp(local_features) * local_mask
+
+        # Pack once for both local blocks when native varlen Flash is eligible.
+        # CPU/FP32 and explicit SDPA use the compact dense neighborhoods.
+        pack_inputs = (
+            x_real.is_cuda and x_real.dtype in (torch.float16, torch.bfloat16)
+            and bool(self.in_blocks)
+            and torch.cuda.get_device_capability(x_real.device)[0] >= 8
+            and all(blk.attn.backend in ("auto", "varlen")
+                    and blk.attn.head_dim % 8 == 0 and blk.attn.head_dim <= 128
+                    for blk in self.in_blocks)
+        )
+        x_real = self._run_local_blocks(x_real, local_mask, pack_inputs)
+        pooled = (x_real.sum(1) / local_mask.sum(1, dtype=torch.float32)).to(x_real.dtype)
+        output = pooled.new_zeros((batch_size * num_points, pooled.shape[-1]))
+        output[centers] = pooled
+        return output.reshape(batch_size, num_points, -1), indices
+
+    def _run_local_blocks(self, values, mask, pack_inputs):
+        """Reuse one packed neighborhood layout throughout the local stack."""
+        offsets = None
+        if pack_inputs:
+            live = mask.squeeze(-1)
+            counts = live.sum(-1, dtype=torch.int32)
+            offsets = torch.cat((counts.new_zeros(1), counts.cumsum(0, dtype=torch.int32)))
+            packed = values[live]
+            packed_mask = torch.ones_like(packed[:, :1], dtype=torch.bool)
+        else:
+            packed, packed_mask = values, mask
         for blk in self.in_blocks:
-            x_real = blk(x_real, mask=local_mask)
-        x = x_real.new_zeros((batch_size * num_points, self.K, x_real.shape[-1]))
-        x[centers] = x_real
-        x = x.view((batch_size, num_points, self.K, -1))
-        mask_neighbors = mask_neighbors.view((batch_size, num_points, self.K, -1))
-        x = torch.sum(x, dim=2) / torch.sum(1e-9 + mask_neighbors, dim=2) * mask
-        return x, indices
+            packed = blk(packed, mask=packed_mask, offsets=offsets, max_seqlen=self.K)
+        if offsets is None:
+            return packed
+        output = packed.new_zeros(values.shape)
+        output[live] = packed
+        return output
 
 
 class MLP(nn.Module):
@@ -501,7 +547,7 @@ class MLP(nn.Module):
         x = self.fc2(x)
         x = self.drop(x)
         if mask is not None:
-            x = x * mask
+            x = x * mask.to(x.dtype)
         return x
 
 
@@ -549,11 +595,14 @@ class AttBlock(nn.Module):
         self.skip_linear = nn.Linear(2 * dim, dim) if skip else None
         self.num_heads = num_heads
 
-    def forward(self, x, mask=None, attn_mask=None, skip=None, offsets=None):
+    def forward(self, x, mask=None, attn_mask=None, skip=None, offsets=None, max_seqlen=None):
+        # FP32 learned prefix tokens can promote a concatenated body tensor.
+        # Re-enter the AMP activation dtype before the residual stream.
+        if torch.is_autocast_enabled(x.device.type):
+            x = x.to(torch.get_autocast_dtype(x.device.type))
         if self.skip_linear is not None and skip is not None:
             x = self.skip_linear(torch.cat([x, skip], dim=-1)) * mask
-        if mask is None:
-            mask = torch.ones_like(x[:, :, 0:1]).bool() if mask is None else mask
+
         if self.use_attn:
             x_norm = self.norm1(x * mask)
             x_attn = (
@@ -567,6 +616,7 @@ class AttBlock(nn.Module):
                         else None
                     ),
                     offsets=offsets,
+                    max_seqlen=max_seqlen,
                     attn_mask=attn_mask,
                     need_weights=False,
                 )[0]
@@ -627,6 +677,8 @@ class TokenAttBlock(nn.Module):
         self.num_heads = num_heads
 
     def forward(self, x, mask=None, skip=None):
+        if torch.is_autocast_enabled(x.device.type):
+            x = x.to(torch.get_autocast_dtype(x.device.type))
         if self.skip_linear is not None and skip is not None:
             x = self.skip_linear(torch.cat([x, skip], dim=-1)) * mask
 

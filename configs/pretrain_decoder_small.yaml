@@ -5,10 +5,10 @@ resuming: false
 size: small
 persistent_workers: true
 check_remote: false
-ema: false
+ema: true
 dataset: pretrain
 mode: pretrain_decoder
-save_tag: pretrain_decoder_smallv2
+save_tag: pretrain_decoder_small
 num_tokens: 10
 num_part: 150
 num_classes: 210
@@ -24,3 +24,6 @@ val_iterations: 500
 lr: 3.0e-05
 feature_drop: 0.1
 wandb: true
+precision: bf16
+prefetch_factor: 32
+max_open_files: 512

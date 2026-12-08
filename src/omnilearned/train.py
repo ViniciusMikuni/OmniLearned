@@ -66,6 +66,7 @@ def batch_loss(model, batch, c, high_level, logs):
         use_clip=c.get("use_clip", False),
         logs=logs,
         efp_scales=c.get("efp_scales"),
+        lca_labels=batch.get("lca_labels"),
         data_pid=(
             dense_batch(batch)["data_pid"]
             if batch.get("data_pid") is not None
@@ -144,7 +145,7 @@ def pass_epoch(
         optimizer.zero_grad(set_to_none=True)
     precision = c.get("precision", "fp32")
     dtype = torch.bfloat16 if precision == "bf16" else torch.float16
-    if c.get("efp_scales") is not None:
+    if c.get("mode") != "encoder" and c.get("efp_scales") is not None:
         # Transfer the four constants once per pass, not once per batch.
         c = {
             **c,
@@ -215,9 +216,13 @@ def pass_epoch(
         "loss_ae",
         "loss_ot",
         "loss_emd",
-        "loss_mass_efp",
-        "loss_exist",
     ]
+    if c.get("mode") == "encoder":
+        keys.append("loss_met_ht")
+    else:
+        keys.extend(("loss_mass_efp", "loss_exist"))
+    if c.get("mode") == "lca":
+        keys.append("loss_lca")
     values = torch.tensor(
         [totals.get(k, 0.0) for k in keys] + [n_events],
         device=device,
@@ -298,18 +303,20 @@ def run(high_level=False, **c):
                 "b2",
                 "sched",
                 "warmup_epoch",
-                "efp_scales",
-                "efp_scale_events",
             ):
                 if key in saved_config:
                     c[key] = saved_config[key]
+            if c.get("mode") == "pretrain_decoder":
+                for key in ("efp_scales", "efp_scale_events"):
+                    if key in saved_config:
+                        c[key] = saved_config[key]
         checkpoint.load_weights(
             model,
             resume,
             fine_tune=starting_finetune,
             checkpoint_path=path,
         )
-    if not high_level and c.get("mode") in ("encoder", "pretrain_decoder"):
+    if not high_level and c.get("mode") == "pretrain_decoder":
         if c.get("efp_scales") is None:
             if rank == 0:
                 print("Estimating fixed EFP loss scales from training jets", flush=True)
@@ -494,10 +501,15 @@ def run(high_level=False, **c):
                 f"lr: {scheduler.get_last_lr()[0]:.6g}",
                 flush=True,
             )
-            print(
-                f"Class Loss: {train_logs['loss_class']:.4f}, "
-                f"Class Val Loss: {val_logs['loss_class']:.4f}"
-            )
+            if c.get("mode") == "lca":
+                print(
+                    f"LCA loss (train/val): {train_logs['loss_lca']:.4f} / {val_logs['loss_lca']:.4f}"
+                )
+            else:
+                print(
+                    f"Class Loss: {train_logs['loss_class']:.4f}, "
+                    f"Class Val Loss: {val_logs['loss_class']:.4f}"
+                )
             if c.get("mode") in ("pretrain", "pretrain_regression", "pretrain_decoder"):
                 print(
                     f"Perturbed Loss: {train_logs['loss_perturbed']:.4f}, "
@@ -519,13 +531,22 @@ def run(high_level=False, **c):
                     f"CLIP Val Loss: {val_logs['loss_clip']:.4f}"
                 )
             if c.get("mode") in ["encoder", "pretrain_decoder"]:
+                if c["mode"] == "encoder":
+                    auxiliary = (
+                        f"MET + HT: {train_logs['loss_met_ht']:.4f} / "
+                        f"{val_logs['loss_met_ht']:.4f}"
+                    )
+                else:
+                    auxiliary = (
+                        f"Mass + EFP: {train_logs['loss_mass_efp']:.4f} / {val_logs['loss_mass_efp']:.4f} | "
+                        f"Existence: {train_logs['loss_exist']:.4f} / {val_logs['loss_exist']:.4f}"
+                    )
                 print(
                     f"AE Loss: {train_logs['loss_ae']:.4f}, "
                     f"AE Val Loss: {val_logs['loss_ae']:.4f} | "
                     f"Hungarian MSE: {train_logs['loss_ot']:.4f} / {val_logs['loss_ot']:.4f} | "
                     f"EMD: {train_logs['loss_emd']:.4f} / {val_logs['loss_emd']:.4f} | "
-                    f"Mass + EFP: {train_logs['loss_mass_efp']:.4f} / {val_logs['loss_mass_efp']:.4f} | "
-                    f"Existence: {train_logs['loss_exist']:.4f} / {val_logs['loss_exist']:.4f}"
+                    f"{auxiliary}"
                 )
             print(
                 f"Time taken for epoch {epoch + 1}: {time.time() - start_time:.2f} sec",

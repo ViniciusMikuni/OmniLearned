@@ -1,11 +1,19 @@
-"""Sequential streamed evaluation and schema-preserving generation."""
+"""Sequential streamed evaluation and schema-preserving generation.
+
+For Belle II LCA evaluation, the preprocessed HDF5 shards supply graFEI
+probabilities. The NPZ fields prediction_prob and belle2_lca_prob store
+float32 class probabilities for unique unordered pairs. Slice either array
+with lca_pair_offsets[i:i+2]; its rows follow np.triu_indices(n, 1) over the
+n real slots from particle_mask[i]. Missing predictions are NaN. Use
+prediction_class_to_native to sum fine-class probabilities into native stages.
+"""
 
 import json
 import zipfile
 from contextlib import ExitStack
 from itertools import groupby
 from pathlib import Path
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 
 import h5py
 import numpy as np
@@ -159,6 +167,8 @@ def load_for_evaluation(c, device, high_level=False):
         "num_add",
         "num_classes",
         "num_gen_classes",
+        "num_lca_classes",
+        "lca_target",
         "qk_norm",
     ]
     model_config = dict(c)
@@ -167,7 +177,7 @@ def load_for_evaluation(c, device, high_level=False):
     for key in architecture:
         if key in saved.get("config", {}):
             model_config[key] = saved["config"][key]
-            if key not in input_layout:
+            if key not in input_layout or c.get("mode") == "lca":
                 c[key] = saved["config"][key]
 
     mode = saved.get("config", {}).get("mode")
@@ -223,30 +233,161 @@ def generated_fields(source, row, prediction, i, counts, width, c):
     return fields
 
 
+def encoder_cloud(decoded, logits, raw):
+    """Rank decoded particles by existence logit for multiplicity-matched export."""
+    _, slots, features = decoded.shape
+    if (raw["lengths"] > slots).any():
+        raise ValueError("Encoder has fewer reconstruction slots than input particles")
+    order = logits.reshape(decoded.shape[:2]).argsort(
+        dim=1, descending=True, stable=True
+    )
+    ordered = decoded.gather(1, order[..., None].expand(-1, -1, features))
+    return ordered.float().cpu().numpy()
+
+
+def encoder_cloud_fields(data, decoded, positions, width, c):
+    """Write only decoded feature columns, using the original padding positions."""
+    layout = FeatureLayout(
+        data.shape[-1],
+        c["pid_idx"] % data.shape[-1] if c.get("use_pid") else None,
+        c["num_add"] if c.get("use_add") else 0,
+    )
+    reconstructed = np.zeros((1, width, data.shape[-1]), dtype=np.float32)
+    reconstructed[0][np.ix_(positions, layout.physical)] = decoded[: len(positions)]
+    return reconstructed
+
+
+# One probability vector per unordered pair, ordered by the upper triangle of
+# the real particle slots. Event i occupies lca_pair_offsets[i:i+2].
+LCA_SCORE_FIELDS = {
+    "prediction_prob", "belle2_lca_prob", "lca_pair_offsets", "prediction_class_to_native"
+}
+
+
+def lca_batch_scores(probability, raw, rows, dataset, width, clipped):
+    values = np.full((len(rows), width, width), -2, dtype=np.int32)
+    packed = []
+    for i, positions in enumerate(raw["positions"].split(raw["lengths"].tolist())):
+        slots = positions.numpy()
+        left, right = np.triu_indices(len(slots), 1)
+        scores = probability[i, left, right]
+        if not np.isfinite(scores).all():
+            raise ValueError(f"Nonfinite OmniLearned LCA probability at file/row {rows[i]}")
+        hard = scores.argmax(axis=-1)
+        values[i, slots[left], slots[right]] = hard
+        values[i, slots[right], slots[left]] = hard
+        values[i, slots, slots] = -1
+        if clipped:
+            fid, row = rows[i]
+            original = np.flatnonzero(dataset._get_file(fid)["particle_mask"][row])
+            n = len(original)
+            p = np.searchsorted(original, slots)
+            a, b = p[left], p[right]
+            indices = a * (2*n - a - 1) // 2 + b - a - 1
+            expanded = np.full((n*(n-1)//2, scores.shape[-1]), np.nan, dtype=np.float32)
+            expanded[indices] = scores
+            scores = expanded
+        packed.append(scores)
+    counts = np.asarray([len(p) for p in packed], dtype=np.int64)
+    return values, np.concatenate(packed), counts
+
+
+def lca_native_map(source, target, classes):
+    vocab = source[target].attrs.get("id_to_native_and_species")
+    if vocab is not None:
+        mapping = np.array([stage for stage, name in json.loads(vocab)], dtype=np.int64)
+        if mapping.shape != (classes,):
+            raise ValueError(f"LCA vocabulary and model width differ in {source.filename}")
+        return mapping
+    if classes == 7:
+        return np.arange(7, dtype=np.int64)
+    if "belle2_lca" in source:
+        raise ValueError(f"Missing native LCA vocabulary on {target} in {source.filename}")
+    return None
+
+
+def check_grafei_input(source):
+    has_baseline = "belle2_lca" in source
+    if has_baseline:
+        events, width = source["particle_mask"].shape
+        capacity = width * (width - 1) // 2
+        scores = source.get("belle2_lca_prob")
+        if (scores is None or scores.shape != (events, capacity, 7)
+                or scores.dtype != np.dtype("<f4")):
+            raise ValueError(
+                f"{source.filename}: expected preprocessed belle2_lca_prob with shape "
+                f"({events}, {capacity}, 7). Rebuild the split with the updated preprocess.py."
+            )
+    return has_baseline
+
+
+def read_grafei_batch(dataset, rows, pair_counts):
+    """Read just the real pair prefix from each split row in the loader's order."""
+    vectors = np.empty((int(pair_counts.sum()), 7), dtype=np.float32)
+    start = 0
+    for fid, group in groupby(enumerate(rows), key=lambda item: item[1][0]):
+        scores = dataset._get_file(fid)["belle2_lca_prob"]
+        for i, (_, row) in group:
+            stop = start + int(pair_counts[i])
+            if stop > start:
+                vectors[start:stop] = scores[row, :stop-start]
+            start = stop
+    return vectors
+
+
+def finish_lca_scores(output, dataset, target):
+    total = int(output["lca_pair_offsets"][-1])
+    for name in ("prediction_prob", "belle2_lca_prob"):
+        if name in output and len(output[name]) != total:
+            raise ValueError(f"Pair count mismatch for {name}")
+    classes = output["prediction_prob"].shape[-1]
+    mapping = None
+    for index, fid in enumerate(np.unique(output["file_id"][:])):
+        current = lca_native_map(dataset._get_file(int(fid)), target, classes)
+        if index and not np.array_equal(current, mapping):
+            raise ValueError("Inconsistent LCA vocabularies across input files")
+        mapping = current
+    if mapping is not None:
+        output.create_dataset("prediction_class_to_native", data=mapping)
+
+
 def run(**c):
     local, rank, size = ddp_setup()
     device = torch.device(f"cuda:{local}" if torch.cuda.is_available() else "cpu")
     seed_everything(c.get("seed", 42) + rank)
     mode, sbi = c["mode"], c.get("sbi", False)
-    if mode not in ("classifier", "regression", "segmentation", "generator", "encoder"):
+    if mode not in (
+        "classifier",
+        "regression",
+        "segmentation",
+        "lca",
+        "generator",
+        "encoder",
+    ):
         raise ValueError(
             "Use classifier evaluation for ftag; supported modes are "
-            "classifier, regression, segmentation, generator and encoder"
+            "classifier, regression, segmentation, lca, generator and encoder"
         )
     if sbi and mode != "generator":
         raise ValueError("SBI requires generator mode")
     model = load_for_evaluation(c, device)
-    loader = make_loader(c, "val", rank, size)
+    loader = make_loader(c, "train", rank, size)
     outdir = Path(c["outdir"] or ".")
     outdir.mkdir(parents=True, exist_ok=True)
     stem = f"outputs_{c['save_tag']}_{c['dataset']}_{rank}"
     sources, width = loader.dataset.file_paths, 0
-    tabular = mode in ("classifier", "regression", "segmentation") or sbi
-    if mode in ("segmentation", "generator", "encoder"):
-        for path in sources:
-            with h5py.File(path) as source:
-                width = max(width, source["data"].shape[1])
+    tabular = mode in ("classifier", "regression", "segmentation", "lca") or sbi
+    has_grafei = None
     try:
+        if mode in ("segmentation", "lca", "generator", "encoder"):
+            for path in sources:
+                with h5py.File(path) as source:
+                    width = max(width, source["data"].shape[1])
+                    if mode == "lca":
+                        baseline = check_grafei_input(source)
+                        if has_grafei is not None and has_grafei != baseline:
+                            raise ValueError("Inconsistent graFEI fields across evaluation shards")
+                        has_grafei = baseline
         with ExitStack() as stack:
             spool = target = None
             for raw in BatchProgress(
@@ -262,6 +403,8 @@ def run(**c):
                 if tabular and spool is None:
                     temporary = stack.enter_context(TemporaryFile(dir=outdir))
                     spool = stack.enter_context(h5py.File(temporary, "w"))
+                    if mode == "lca":
+                        append(spool, "lca_pair_offsets", np.zeros(1, dtype=np.int64))
                 batch = to_device(raw, device)
                 dense = dense_batch(batch)
                 kwargs = model_inputs(dense)
@@ -279,18 +422,24 @@ def run(**c):
                                 )
                                 prediction = prediction[:, :200]
                             prediction = prediction.softmax(-1)
-                    elif mode in ("segmentation", "encoder"):
+                    elif mode in ("segmentation", "encoder", "lca"):
                         output = model(
                             batch["X"],
                             batch["y"],
                             offsets=batch["offsets"],
                             **model_inputs(batch),
                         )
-                        prediction = (
-                            output["z_pred"].chunk(2, dim=-1)[0]
-                            if mode == "segmentation"
-                            else output["latent"]
-                        )
+                        if mode == "lca":
+                            probabilities = output["lca_logits"].softmax(dim=-1, dtype=torch.float32)
+                            prediction = probabilities.cpu().numpy()
+                            del probabilities
+                        elif mode == "segmentation":
+                            prediction = output["z_pred"].chunk(2, dim=-1)[0]
+                        else:
+                            prediction = output["latent"]
+                            reconstructed = encoder_cloud(
+                                output["x_hat"], output["mask_logits"], raw
+                            )
                     else:
                         maximum = int(batch["stored_shape"][:, 0].max())
                         mult = dense["cond"][:, -1]
@@ -360,6 +509,17 @@ def run(**c):
                     results.update(
                         prediction=values, pid=targets, lengths=raw["lengths"]
                     )
+                elif mode == "lca":
+                    values, probabilities, counts = lca_batch_scores(
+                        prediction, raw, rows, loader.dataset, width, c.get("clip_inputs", False)
+                    )
+                    if has_grafei:
+                        results["belle2_lca_prob"] = read_grafei_batch(loader.dataset, rows, counts)
+                    results.update(
+                        prediction=values, prediction_prob=probabilities,
+                        lca_pair_offsets=spool["lca_pair_offsets"][-1] + counts.cumsum(),
+                        pid=raw["y"].long(), lengths=raw["lengths"],
+                    )
                 elif tabular:
                     results.update(prediction=prediction.cpu(), pid=batch["y"].cpu())
                 if tabular:
@@ -382,7 +542,7 @@ def run(**c):
                                 "row_id",
                                 "source",
                                 "metadata",
-                            },
+                            } | (LCA_SCORE_FIELDS if mode == "lca" else set()),
                         )
                     continue
                 for i, (fid, row) in enumerate(rows):
@@ -402,6 +562,15 @@ def run(**c):
                         width,
                         c,
                     )
+                    if mode == "encoder":
+                        start, stop = raw["offsets"][i : i + 2]
+                        fields["ae_reconstructed"] = encoder_cloud_fields(
+                            source["data"],
+                            reconstructed[i],
+                            raw["positions"][start:stop].numpy(),
+                            width,
+                            c,
+                        )
                     fields.pop("global", None)
                     fields.pop("cond", None)
                     copy_global(source, row, target)
@@ -413,10 +582,20 @@ def run(**c):
                     )
                     for name, value in fields.items():
                         append(target, name, value)
-                        if name in source:
+                        if name == "ae_reconstructed":
+                            target[name].attrs.update(source["data"].attrs)
+                        elif name in source:
                             target[name].attrs.update(source[name].attrs)
             if spool is not None and "prediction" in spool:
-                export_npz(spool, outdir / f"{stem}.npz")
+                if mode == "lca":
+                    finish_lca_scores(spool, loader.dataset, c.get("lca_target", "lca_labels"))
+                    # Publish only complete archives, preserving an earlier run if export fails.
+                    with TemporaryDirectory(dir=outdir) as staging:
+                        temporary_path = Path(staging) / f"{stem}.npz"
+                        export_npz(spool, temporary_path)
+                        temporary_path.replace(outdir / f"{stem}.npz")
+                else:
+                    export_npz(spool, outdir / f"{stem}.npz")
         # Keep the store-owning rank alive until every rank has saved its output.
         # Only synchronize successful runs; a barrier in finally can hide errors.
         if dist.is_initialized():

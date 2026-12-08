@@ -2,6 +2,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from omnilearned import attention
 from omnilearned.attention import Attention
 from omnilearned.diffusion import MPFourier, get_logsnr_alpha_sigma, perturb
 from omnilearned.layers import (
@@ -55,6 +56,8 @@ class PET2(nn.Module):
         qk_norm=False,
         attention_backend="auto",
         activation_checkpointing=False,
+        num_lca_classes=7,
+        lca_interaction_bias=None,  # Accepted for callers of the earlier opt-in version.
     ):
         super().__init__()
         if type(num_tokens) is not int or num_tokens < 1:
@@ -65,6 +68,7 @@ class PET2(nn.Module):
             "generator",
             "regression",
             "segmentation",
+            "lca",
             "ftag",
             "pretrain",
             "pretrain_regression",
@@ -140,6 +144,20 @@ class PET2(nn.Module):
                 num_tokens=num_tokens,
                 num_classes=num_classes,
                 use_attn=use_attn,
+            )
+
+        if self.mode == "lca":
+            self.lca_head = PETLCA(
+                base_dim,
+                num_lca_classes,
+                num_heads,
+                self.num_tokens + self.num_add,
+                mlp_ratio,
+                norm_layer,
+                act_layer,
+                mlp_drop,
+                attn_drop,
+                use_interaction_bias=use_int,
             )
 
         if use_generator:
@@ -243,13 +261,14 @@ class PET2(nn.Module):
             "classifier",
             "regression",
             "segmentation",
+            "lca",
             "pretrain",
             "pretrain_decoder",
             "pretrain_regression",
             "ftag",
             "encoder",
         ]:
-            x_body, body_mask = self.body(
+            body_output = self.body(
                 x,
                 cond,
                 pid,
@@ -257,7 +276,9 @@ class PET2(nn.Module):
                 torch.zeros_like(time),
                 mask=mask,
                 return_mask=True,
+                return_interaction=(self.mode == "lca" and self.body.use_int),
             )
+            x_body, body_mask = body_output[:2]
 
             if self.mode in [
                 "classifier",
@@ -279,7 +300,7 @@ class PET2(nn.Module):
             if self.mode == "ftag" or self.mode == "segmentation":
                 z_pred = self.generator(x_body, y, mask=body_mask)
 
-        return {
+        result = {
             "y_pred": y_pred,
             "y_perturb": y_perturb,
             "z_pred": z_pred,
@@ -295,6 +316,69 @@ class PET2(nn.Module):
             "mask": mask,
             "body_mask": body_mask,
         }
+        if self.mode == "lca":
+            result["lca_logits"] = self.lca_head(*body_output)
+        return result
+
+
+class PETLCA(nn.Module):
+    """Contextualize particles and score unordered pairs in the same event."""
+
+    def __init__(
+        self,
+        dim,
+        num_classes,
+        num_heads,
+        prefix,
+        mlp_ratio,
+        norm_layer,
+        act_layer,
+        mlp_drop,
+        attn_drop,
+        use_interaction_bias=False,
+    ):
+        super().__init__()
+        if num_classes < 2:
+            raise ValueError("num_lca_classes must be at least 2")
+        self.prefix = prefix
+        self.num_classes = num_classes
+        self.rank = dim // num_heads
+        self.blocks = nn.ModuleList(
+            AttBlock(
+                dim=dim,
+                num_heads=num_heads,
+                mlp_ratio=mlp_ratio,
+                norm_layer=norm_layer,
+                act_layer=act_layer,
+                mlp_drop=mlp_drop,
+                attn_drop=attn_drop,
+                use_int=use_interaction_bias,
+            )
+            for _ in range(2)
+        )
+        self.pair_projection = nn.Linear(dim, 2 * num_classes * self.rank)
+        self.interaction_projection = (
+            nn.Linear(num_heads, num_classes, bias=False) if use_interaction_bias else None
+        )
+
+    def forward(self, tokens, mask, attention_bias=None, particle_bias=None):
+        for block in self.blocks:
+            tokens = block(tokens, mask=mask, attn_mask=attention_bias)
+        particles = tokens[:, self.prefix :]
+        b, n, _ = particles.shape
+        q, k = (
+            self.pair_projection(particles)
+            .reshape(b, n, self.num_classes, 2 * self.rank)
+            .transpose(1, 2)
+            .chunk(2, dim=-1)
+        )
+        scores = (q * self.rank**-0.5) @ k.transpose(-1, -2)
+        if self.interaction_projection is not None:
+            # Use the finite particle-only bias; the attention mask includes -inf padding.
+            class_bias = self.interaction_projection(particle_bias.movedim(1, -1))
+            scores = scores + class_bias.movedim(-1, 1)
+        # Symmetrize both terms, including directional or dropout-dependent biases.
+        return ((scores + scores.transpose(-1, -2)) * 0.5).movedim(1, -1)
 
 
 class PET_decoder(nn.Module):
@@ -779,6 +863,7 @@ class PET_body(nn.Module):
         time=None,
         mask=None,
         return_mask=False,
+        return_interaction=False,
     ):
         B = x.shape[0]
         mask = x[:, :, 2:3] != 0 if mask is None else mask.bool()
@@ -825,7 +910,12 @@ class PET_body(nn.Module):
             # Create time token
             x = torch.cat([self.time_embed(self.MPFourier(time)).unsqueeze(1), x], 1)
 
-        x = torch.cat([token, x], 1)
+        # Embedding-table additions can promote x to FP32 under autocast.
+        # Prepare the stack and its shared bias in the attention compute dtype.
+        prepare_bias = getattr(attention, "prepare_interaction_bias", None)
+        if prepare_bias is not None and torch.is_autocast_enabled(x.device.type):
+            x = x.to(torch.get_autocast_dtype(x.device.type))
+        x = torch.cat([token.to(x.dtype) if prepare_bias is not None else token, x], 1)
 
         prefix = self.num_tokens + self.num_add
         mask = torch.cat(
@@ -833,12 +923,13 @@ class PET_body(nn.Module):
         )
         attn_mask = None
         if self.use_int:
-            attn_mask = x.new_zeros((B * self.num_heads, x.shape[1], x.shape[1]))
-            attn_mask[:, prefix:, prefix:] = x_int
-            attn_mask = attn_mask.view(B, self.num_heads, x.shape[1], x.shape[1])
-            attn_mask = attn_mask.masked_fill(
-                ~mask.squeeze(-1)[:, None, None, :], -torch.inf
-            )
+            if prepare_bias is not None:
+                attn_mask = prepare_bias(x_int, mask, self.num_heads, prefix, x.dtype)
+            else:
+                # Original OmniLearned attention uses a dense additive bias.
+                pairs = x_int.unflatten(0, (B, self.num_heads)).to(x.dtype)
+                attn_mask = nn.functional.pad(pairs, (prefix, 0, prefix, 0))
+                attn_mask = attn_mask.masked_fill(~mask[:, None, None, :, 0], -torch.inf)
         dense_mask, dense_shape = mask, x.shape
         offsets = None
         if attn_mask is None:
@@ -868,6 +959,8 @@ class PET_body(nn.Module):
             dense = x.new_zeros(dense_shape)
             dense[dense_mask.squeeze(-1)] = x
             x = dense
+        if return_interaction:
+            return x, dense_mask, attn_mask, x_int.unflatten(0, (B, self.num_heads))
         return (x, dense_mask) if return_mask else x
 
 
@@ -934,3 +1027,5 @@ class MLPGEN(nn.Module):
             z = blk(z)
         z = self.out(z)
         return z
+
+

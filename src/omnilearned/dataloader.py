@@ -14,7 +14,7 @@ import numpy as np
 import requests
 import torch
 import torch.distributed as dist
-from torch.utils.data import DataLoader, Dataset, Sampler
+from torch.utils.data import BatchSampler, DataLoader, Dataset, Sampler
 
 from omnilearned.data_spec import LABEL_OFFSETS, PRETRAIN_DATASETS, FeatureLayout
 
@@ -219,6 +219,18 @@ class IndexTable:
         fid, row = self.maps[group][int(index - start)]
         return int(fid + self.file_offsets[group]), int(row)
 
+    def lookup(self, indices):
+        """Resolve a batch without one searchsorted/Python call per event."""
+        indices = np.asarray(indices, dtype=np.int64)
+        groups = np.searchsorted(self.ends, indices, side="right")
+        result = np.empty((len(indices), 2), dtype=np.int64)
+        for group in np.unique(groups):
+            selected = groups == group
+            start = self.ends[group - 1] if group else 0
+            result[selected] = self.maps[group][indices[selected] - start]
+            result[selected, 0] += self.file_offsets[group]
+        return result
+
     def __getstate__(self):
         return {"paths": self.paths}
 
@@ -243,6 +255,8 @@ class HEPDataset(Dataset):
         zero_add=False,
         max_open_files=8,
         dataset_name="",
+        lca_target="lca_labels",
+        num_lca_classes=7,
     ):
         self.file_paths, self.file_indices = list(map(str, file_paths)), file_indices
         self.use_cond, self.use_pid, self.use_add = use_cond, use_pid, use_add
@@ -250,6 +264,8 @@ class HEPDataset(Dataset):
         self.clip_inputs, self.mode = clip_inputs, mode
         self.nevts, self.global_only, self.zero_add = nevts, global_only, zero_add
         self.max_open_files = max_open_files
+        self.lca_target = lca_target
+        self.num_lca_classes = num_lca_classes
         self.label_shift = LABEL_OFFSETS.get(dataset_name, 0)
         self._file_cache, self._pid = OrderedDict(), os.getpid()
 
@@ -278,9 +294,38 @@ class HEPDataset(Dataset):
             while len(self._file_cache) >= self.max_open_files:
                 _, old = self._file_cache.popitem(last=False)
                 old.close()
-            self._file_cache[i] = h5py.File(self.file_paths[i], "r")
+            source = h5py.File(self.file_paths[i], "r")
+            if self.mode == "lca":
+                try:
+                    self._check_lca_source(source)
+                except Exception:
+                    source.close()
+                    raise
+            self._file_cache[i] = source
         self._file_cache.move_to_end(i)
         return self._file_cache[i]
+
+    def _check_lca_source(self, source):
+        n, width, _ = source["data"].shape
+        target = source[self.lca_target]
+        if (
+            source["particle_mask"].shape != (n, width)
+            or target.shape != (n, width, width)
+            or target.dtype.kind != "i"
+        ):
+            raise ValueError(
+                f"Expected a signed integer LCA matrix aligned with particle_mask in {source.filename}"
+            )
+        vocab = target.attrs.get("id_to_native_and_species")
+        expected = len(json.loads(vocab)) if vocab is not None else None
+        if self.lca_target == "lca_labels_native" and "lca_labels" in source:
+            projection = source["lca_labels"].attrs.get("id_to_native_and_species")
+            if projection is not None:
+                expected = 1 + max(stage for stage, _ in json.loads(projection))
+        if expected is not None and expected != self.num_lca_classes:
+            raise ValueError(
+                f"num_lca_classes={self.num_lca_classes} disagrees with {self.lca_target} vocabulary in {source.filename}"
+            )
 
     def _sample(self, fid, row, arrays):
         # Match upstream: pretrain preserves global IDs; standalone subtracts.
@@ -296,7 +341,11 @@ class HEPDataset(Dataset):
             return out
         x = torch.as_tensor(arrays["data"], dtype=torch.float32)
         out["stored_shape"] = tuple(x.shape)
-        mask = x[:, 2] != 0
+        mask = (
+            torch.as_tensor(arrays["particle_mask"], dtype=torch.bool)
+            if self.mode == "lca"
+            else x[:, 2] != 0
+        )
         if self.clip_inputs:
             mask &= (torch.hypot(x[:, 0], x[:, 1]) < 0.8) & (x[:, 2] > -0.7)
             x[:, 3] = torch.maximum(x[:, 3], x[:, 2])
@@ -313,6 +362,15 @@ class HEPDataset(Dataset):
             out["add_info"] = x[:, layout.additional]
             if self.zero_add:
                 out["add_info"] = torch.zeros_like(out["add_info"])
+        if self.mode == "lca":
+            labels = torch.as_tensor(arrays[self.lca_target])[
+                positions[:, None], positions
+            ]
+            if labels.numel() and int(labels.max()) >= self.num_lca_classes:
+                raise ValueError(
+                    f"LCA target exceeds num_lca_classes={self.num_lca_classes} in file {fid}, row {row}"
+                )
+            out["lca_labels"] = labels
         if "data_pid" in arrays:
             out["data_pid"] = torch.as_tensor(
                 arrays["data_pid"],
@@ -333,6 +391,8 @@ class HEPDataset(Dataset):
                 keys.append("global")
             if self.mode in ("ftag", "segmentation"):
                 keys.append("data_pid")
+            if self.mode == "lca":
+                keys.extend(("particle_mask", self.lca_target))
             selection = (
                 slice(int(rows[0]), int(rows[-1]) + 1)
                 if len(rows) == rows[-1] - rows[0] + 1
@@ -345,11 +405,179 @@ class HEPDataset(Dataset):
                 )
         return result
 
+    def _pack_arrays(self, arrays, file_ids, rows):
+        """Prepare equally shaped events together, including both LCA axes."""
+        labels = np.asarray(arrays["pid"], dtype=np.float32) - self.label_shift
+        out = {
+            "y": torch.as_tensor(labels, dtype=torch.float32),
+            "file_id": torch.as_tensor(file_ids, dtype=torch.long),
+            "row_id": torch.as_tensor(rows, dtype=torch.long),
+            "cond": (
+                torch.as_tensor(arrays["global"], dtype=torch.float32)
+                if "global" in arrays else None
+            ),
+        }
+        if self.global_only:
+            return out, None
+        x = torch.as_tensor(arrays["data"], dtype=torch.float32)
+        batch, stored_width, features = x.shape
+        mask = (
+            torch.as_tensor(arrays["particle_mask"], dtype=torch.bool)
+            if self.mode == "lca" else x[..., 2] != 0
+        )
+        if self.clip_inputs:
+            mask = mask & (torch.hypot(x[..., 0], x[..., 1]) < 0.8) & (x[..., 2] > -0.7)
+            x[..., 3] = torch.maximum(x[..., 3], x[..., 2])
+        event, positions = mask.nonzero(as_tuple=True)
+        lengths = mask.sum(1, dtype=torch.long)
+        offsets = torch.cat((lengths.new_zeros(1), lengths.cumsum(0)))
+        packed = x[event, positions]
+        pid_idx = self.pid_idx % features if self.use_pid else None
+        layout = FeatureLayout(features, pid_idx, self.num_add if self.use_add else 0)
+        out.update(
+            lengths=lengths,
+            offsets=offsets,
+            stored_shape=torch.tensor([stored_width, features]).expand(batch, 2).clone(),
+            X=packed[:, layout.physical],
+            positions=positions,
+            pid=packed[:, pid_idx].long() if self.use_pid else None,
+            add_info=packed[:, layout.additional] if self.use_add else None,
+            data_pid=None,
+        )
+        if self.use_add and self.zero_add:
+            out["add_info"].zero_()
+        if "data_pid" in arrays:
+            out["data_pid"] = torch.as_tensor(
+                arrays["data_pid"],
+                dtype=torch.float32 if self.mode == "segmentation" else torch.long,
+            )[event, positions]
+        if self.mode == "lca":
+            source = torch.as_tensor(arrays[self.lca_target])
+            width = max(1, int(lengths.max()))
+            if stored_width:
+                selected = torch.zeros((batch, width), dtype=torch.long)
+                selected[event, torch.arange(len(event)) - offsets[event]] = positions
+                labels = source[
+                    torch.arange(batch)[:, None, None],
+                    selected[:, :, None], selected[:, None, :],
+                ]
+                valid = torch.arange(width)[None, :] < lengths[:, None]
+                labels.masked_fill_(~(valid[:, :, None] & valid[:, None, :]), -2)
+            else:
+                labels = source.new_full((batch, width, width), -2)
+            invalid = (labels >= self.num_lca_classes).flatten(1).any(1)
+            if invalid.any():
+                i = int(invalid.nonzero()[0, 0])
+                raise ValueError(
+                    f"LCA target exceeds num_lca_classes={self.num_lca_classes} "
+                    f"in file {int(out['file_id'][i])}, row {int(out['row_id'][i])}"
+                )
+            out["lca_labels"] = labels
+        return out, event
+
+    def get_batch(self, indices):
+        """Read the requested events and return the usual packed batch directly.
+
+        Read selections and sample order are unchanged. Compatible arrays from
+        different files are prepared together; different stored particle counts
+        are packed separately and scattered back into the requested order.
+        """
+        if not len(indices):
+            raise ValueError("Cannot prepare an empty batch")
+        identities = (
+            self.file_indices.lookup(indices)
+            if isinstance(self.file_indices, IndexTable)
+            else np.asarray([self.file_indices[i] for i in indices], dtype=np.int64)
+        )
+        keys = ["pid"] + ([] if self.global_only else ["data"])
+        if self.use_cond:
+            keys.append("global")
+        if self.mode in ("ftag", "segmentation"):
+            keys.append("data_pid")
+        if self.mode == "lca":
+            keys.extend(("particle_mask", self.lca_target))
+        files, first = np.unique(identities[:, 0], return_index=True)
+        compatible = {}
+        # Preserve first-use file order (and the existing file-handle LRU).
+        for fid in files[np.argsort(first)]:
+            order = np.flatnonzero(identities[:, 0] == fid)
+            rows, inverse = np.unique(identities[order, 1], return_inverse=True)
+            selection = (
+                slice(int(rows[0]), int(rows[-1]) + 1)
+                if len(rows) == rows[-1] - rows[0] + 1 else rows
+            )
+            source = self._get_file(int(fid))
+            arrays = {key: source[key][selection][inverse] for key in keys}
+            shape = tuple((key, arrays[key].shape[1:], arrays[key].dtype.str) for key in keys)
+            compatible.setdefault(shape, []).append((order, arrays))
+        parts = []
+        for items in compatible.values():
+            order = np.concatenate([item[0] for item in items])
+            permutation = np.argsort(order, kind="stable")
+            order = order[permutation]
+            arrays = {}
+            for key in keys:
+                array = items[0][1][key] if len(items) == 1 else np.concatenate(
+                    [item[1][key] for item in items], axis=0
+                )
+                arrays[key] = array if len(items) == 1 else array[permutation]
+            batch, event = self._pack_arrays(arrays, identities[order, 0], identities[order, 1])
+            parts.append((torch.as_tensor(order), batch, event))
+        if len(parts) == 1:
+            return parts[0][1]
+        return _merge_prepared_batches(parts, len(indices))
+
     def __getitem__(self, index):
+        if isinstance(index, (list, tuple, np.ndarray)):
+            return self.get_batch(index)
         return self.__getitems__([index])[0]
 
 
+def _merge_prepared_batches(parts, size):
+    """Restore event and particle order across different stored array shapes."""
+    first = parts[0][1]
+    out = {}
+    for key in ("y", "file_id", "row_id", "cond", "stored_shape", "lengths"):
+        if key not in first:
+            continue
+        template = first[key]
+        if template is None:
+            out[key] = None
+            continue
+        out[key] = template.new_empty((size, *template.shape[1:]))
+        for order, batch, _ in parts:
+            if batch[key].shape[1:] != template.shape[1:]:
+                raise ValueError(f"Incompatible {key} shapes across files")
+            out[key][order] = batch[key]
+    if "X" not in first:
+        return out
+    lengths = out["lengths"]
+    out["offsets"] = torch.cat((lengths.new_zeros(1), lengths.cumsum(0)))
+    for key in ("X", "pid", "add_info", "data_pid", "positions"):
+        template = first[key]
+        out[key] = None if template is None else template.new_empty(
+            (int(out["offsets"][-1]), *template.shape[1:])
+        )
+    for order, batch, event in parts:
+        destination = out["offsets"][order[event]] + torch.arange(len(event)) - batch["offsets"][event]
+        for key in ("X", "pid", "add_info", "data_pid", "positions"):
+            if out[key] is not None:
+                if batch[key].shape[1:] != out[key].shape[1:]:
+                    raise ValueError(f"Incompatible {key} shapes across files")
+                out[key][destination] = batch[key]
+    if "lca_labels" in first:
+        width = max(1, int(lengths.max()))
+        out["lca_labels"] = first["lca_labels"].new_full((size, width, width), -2)
+        for order, batch, _ in parts:
+            n = batch["lca_labels"].shape[1]
+            out["lca_labels"][order, :n, :n] = batch["lca_labels"].to(out["lca_labels"].dtype)
+    return out
+
+
 def collate_point_cloud(batch, max_part=None, k=None):
+    if isinstance(batch, dict):
+        # load_data disables automatic batching: get_batch already packed it.
+        return batch
     out = {
         "y": torch.stack([b["y"] for b in batch]),
         "file_id": torch.tensor([b["file_id"] for b in batch]),
@@ -372,6 +600,13 @@ def collate_point_cloud(batch, max_part=None, k=None):
         out[key] = (
             torch.cat([b[key] for b in batch]) if all(key in b for b in batch) else None
         )
+    if "lca_labels" in batch[0]:
+        width = max(1, int(lengths.max()))
+        labels = batch[0]["lca_labels"].new_full((len(batch), width, width), -2)
+        for i, sample in enumerate(batch):
+            n = len(sample["X"])
+            labels[i, :n, :n] = sample["lca_labels"]
+        out["lca_labels"] = labels
     return out
 
 
@@ -459,9 +694,13 @@ class BucketBatchSampler(Sampler):
             lengths = []
             for index in window:
                 fid, row = self.dataset.file_indices[index]
-                lengths.append(
-                    np.count_nonzero(self.dataset._get_file(fid)["data"][row, :, 2])
+                source = self.dataset._get_file(fid)
+                mask = (
+                    source["particle_mask"][row]
+                    if self.dataset.mode == "lca"
+                    else source["data"][row, :, 2]
                 )
+                lengths.append(np.count_nonzero(mask))
             ordered = [window[i] for i in np.argsort(lengths, kind="stable")]
             for start in range(0, len(ordered), self.batch_size):
                 yield ordered[start : start + self.batch_size]
@@ -494,6 +733,8 @@ def load_data(
     global_only=False,
     zero_add=False,
     bucket_size=0,
+    lca_target="lca_labels",
+    num_lca_classes=7,
 ):
     if min(batch, prefetch_factor, max_open_files) < 1 or num_workers < 0:
         raise ValueError("Invalid batch, cache, prefetch or worker setting")
@@ -528,6 +769,8 @@ def load_data(
         zero_add=zero_add,
         max_open_files=max_open_files,
         dataset_name=dataset_name,
+        lca_target=lca_target,
+        num_lca_classes=num_lca_classes,
     )
     sampler = RankSampler(
         len(data),
@@ -545,11 +788,13 @@ def load_data(
         else {}
     )
     if bucket_size and shuffle:
-        options["batch_sampler"] = BucketBatchSampler(sampler, data, batch, bucket_size)
+        batches = BucketBatchSampler(sampler, data, batch, bucket_size)
     else:
-        options.update(batch_size=batch, sampler=sampler)
+        batches = BatchSampler(sampler, batch_size=batch, drop_last=False)
     loader = DataLoader(
         data,
+        batch_size=None,
+        sampler=batches,
         num_workers=num_workers,
         pin_memory=torch.cuda.is_available(),
         collate_fn=collate_point_cloud,

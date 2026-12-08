@@ -101,6 +101,38 @@ class CLIPLoss(nn.Module):
         return {"contrastive_loss": total_loss} if output_dict else total_loss
 
 
+def met_ht_loss(x_hat, x, mask, mask_logits, eps=1e-8):
+    """Compare transverse momentum sums, normalized by the target HT."""
+
+    def sums(features, weights):
+        phi, log_pt = features[..., 1:3].unbind(-1)
+        pt = log_pt.exp() * weights
+        transverse = torch.stack(
+            ((pt * phi.cos()).sum(-1), (pt * phi.sin()).sum(-1)), dim=-1
+        )
+        return torch.stack((transverse.norm(dim=-1), pt.sum(-1)), dim=-1)
+
+    valid = mask.reshape(x.shape[:2]).bool()
+    truth = sums(torch.where(valid[..., None], x, 0.0), valid)
+    # Combine log-pT and log-presence before exponentiating.
+    pred = torch.cat(
+        (
+            x_hat[..., :2],
+            x_hat[..., 2:3] + F.logsigmoid(mask_logits.reshape(*x_hat.shape[:2], 1)),
+        ),
+        dim=-1,
+    )
+    prediction = sums(pred, 1.0)
+    nonempty = valid.any(-1)
+    scale = torch.where(nonempty, truth[:, 1].clamp_min(eps), 1.0)
+    residual = torch.where(nonempty[:, None], prediction - truth, 0.0)
+    error = residual / scale[:, None]
+    per_event = F.smooth_l1_loss(
+        error, torch.zeros_like(error), reduction="none"
+    ).sum(-1)
+    return per_event.sum() / nonempty.sum().clamp_min(1)
+
+
 def jet_mass_loss(x_hat, x, mask, mask_logits, eps=1e-8):
     """Massless-constituent approximation; features: deta, dphi, log_pt, log_E."""
 
@@ -673,6 +705,7 @@ def get_param_groups(model, wd, lr, lr_factor=1.0, fine_tune=False, freeze=False
             is_new_layer = name.startswith(
                 (
                     "classifier.out",
+                    "lca_head.",
                     "generator",
                     "body.cond",
                     "body.add_embed",
@@ -684,6 +717,21 @@ def get_param_groups(model, wd, lr, lr_factor=1.0, fine_tune=False, freeze=False
             rate = lr * lr_factor if fine_tune and is_new_layer else lr
             groups.setdefault((decay, rate), []).append(p)
     return [{"params": ps, "weight_decay": d, "lr": r} for (d, r), ps in groups.items()]
+
+
+def lca_loss(logits, labels, particle_mask):
+    """Mean cross entropy over distinct supervised particle pairs in the batch."""
+    if labels is None or logits.shape[:3] != labels.shape:
+        raise ValueError(
+            "LCA logits and labels must share (batch, particles, particles)"
+        )
+    valid = (labels >= 0) & particle_mask[:, :, None] & particle_mask[:, None, :]
+    valid = valid.triu(diagonal=1)
+    # Sum also yields a differentiable zero when an entire batch has no pairs.
+    total = F.cross_entropy(
+        logits[valid].float(), labels[valid].long(), reduction="sum"
+    )
+    return total / valid.sum().clamp_min(1)
 
 
 def get_loss(
@@ -698,6 +746,7 @@ def get_loss(
     logs=None,
     data_pid=None,
     efp_scales=None,
+    lca_labels=None,
 ):
     terms, zero = {}, outputs["x"].sum() * 0
 
@@ -737,6 +786,8 @@ def get_loss(
             outputs["y_perturb"], None if "regression" in mode else outputs["alpha"]
         )
     mask = outputs["mask"].squeeze(-1)
+    if mode == "lca":
+        terms["loss_lca"] = lca_loss(outputs["lca_logits"], lca_labels, mask)
     if outputs.get("z_pred") is not None:
         pred = outputs["z_pred"]
         if data_pid is not None:
@@ -776,22 +827,26 @@ def get_loss(
             )
             reconstruction_mse, presence_target = hungarian_loss(*args)
             reconstruction_emd = emd_loss(*args)
-            reconstruction_mass = jet_mass_loss(*args)
-            reconstruction_efp = jet_efp_loss(*args, scales=efp_scales)
-            reconstruction_presence = F.binary_cross_entropy_with_logits(
-                args[3].reshape_as(presence_target), presence_target
-            )
-        reconstruction_mass_efp = reconstruction_mass + reconstruction_efp
-        reconstruction = (
-            reconstruction_emd + reconstruction_mse + reconstruction_mass_efp
-        )
+            reconstruction = reconstruction_emd + reconstruction_mse
+            if mode == "encoder":
+                transverse = met_ht_loss(*args)
+                reconstruction = reconstruction + transverse
+                if logs is not None:
+                    logs["loss_met_ht"] = transverse.detach()
+            else:
+                mass_efp = jet_mass_loss(*args) + jet_efp_loss(*args, scales=efp_scales)
+                presence = F.binary_cross_entropy_with_logits(
+                    args[3].reshape_as(presence_target), presence_target
+                )
+                reconstruction = reconstruction + mass_efp + presence
+                if logs is not None:
+                    logs["loss_mass_efp"] = mass_efp.detach()
+                    logs["loss_exist"] = presence.detach()
         if logs is not None:
             logs["loss_emd"] = reconstruction_emd.detach()
             # The legacy loss_ot key records Hungarian-matched feature MSE.
             logs["loss_ot"] = reconstruction_mse.detach()
-            logs["loss_mass_efp"] = reconstruction_mass_efp.detach()
-            logs["loss_exist"] = reconstruction_presence.detach()
-        terms["loss_ae"] = reconstruction + reconstruction_presence
+        terms["loss_ae"] = reconstruction
     if (
         use_clip
         and outputs.get("x_body") is not None

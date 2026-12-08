@@ -1,4 +1,4 @@
-"""MHA-compatible attention: FlexAttention for CUDA bias, varlen, and SDPA."""
+"""MHA-compatible attention: varlen, trainable-bias SDPA, and Flex inference."""
 
 import math
 
@@ -58,6 +58,50 @@ def _flex_with_bias(q, k, v, bias, key_padding_mask, scale):
     )
 
 
+def _sdpa_bias(attn_mask, key_padding_mask, q, k):
+    """Prepare a dtype-matched, aligned bias for efficient CUDA SDPA.
+
+    Align row strides to eight elements for CUDA's memory-efficient backend.
+    The returned slice retains all original entries and their gradients.
+    """
+    bias = attn_mask
+    if bias is not None:
+        if bias.ndim == 3:
+            bias = bias.reshape(q.shape[0], q.shape[1], q.shape[2], k.shape[2])
+        if bias.dtype == torch.bool:
+            bias = torch.zeros_like(bias, dtype=q.dtype).masked_fill(bias, -torch.inf)
+        else:
+            bias = bias.to(q.dtype)
+    if key_padding_mask is not None:
+        valid = ~key_padding_mask[:, None, None, :]
+        bias = valid if bias is None else bias.masked_fill(~valid, -torch.inf)
+    if q.is_cuda and bias is not None and bias.dtype != torch.bool:
+        # An already aligned bias needs no copy.
+        if bias.stride(-1) != 1 or any(s % 8 for s in bias.stride()[:-1]):
+            width = bias.shape[-1]
+            bias = F.pad(bias, (0, (-width) % 8)).contiguous()[..., :width]
+    return bias
+
+
+def prepare_interaction_bias(particle_bias, valid_mask, num_heads, prefix, dtype):
+    """Build one prefix-inclusive, masked and aligned bias for a body stack.
+
+    All blocks receive this same tensor. _sdpa_bias then returns it unchanged:
+    no repeated dtype conversion, key-mask application, or alignment copies.
+    """
+    valid = valid_mask.squeeze(-1).bool() if valid_mask.ndim == 3 else valid_mask.bool()
+    batch, length = valid.shape
+    count = length - prefix
+    if count < 0 or particle_bias.shape != (batch * num_heads, count, count):
+        raise ValueError("Particle interaction bias and body mask have incompatible shapes")
+    stride = ((length + 7) // 8) * 8 if particle_bias.is_cuda else length
+    full = particle_bias.new_zeros((batch, num_heads, length, stride), dtype=dtype)
+    full[:, :, prefix:, prefix:length] = particle_bias.reshape(batch, num_heads, count, count).to(dtype)
+    aligned_valid = F.pad(valid, (0, stride - length), value=False)
+    full.masked_fill_(~aligned_valid[:, None, None, :], -torch.inf)
+    return full[..., :length]
+
+
 class Attention(nn.Module):
     def __init__(
         self,
@@ -101,6 +145,7 @@ class Attention(nn.Module):
         attn_mask=None,
         need_weights=False,
         offsets=None,
+        max_seqlen=None,
     ):
         if self.backend not in ("auto", "sdpa", "varlen"):
             raise ValueError("attention backend must be auto, sdpa, or varlen")
@@ -161,7 +206,9 @@ class Attention(nn.Module):
             from torch.nn.attention.varlen import varlen_attn
 
             cu = offsets.to(torch.int32)
-            maximum = int((offsets[1:] - offsets[:-1]).max())
+            # Local neighborhoods supply K once as a safe upper bound, avoiding
+            # a device-to-host length reduction in every local block.
+            maximum = int((offsets[1:] - offsets[:-1]).max()) if max_seqlen is None else max_seqlen
             out = varlen_attn(
                 q.contiguous(),
                 k.contiguous(),
@@ -180,25 +227,21 @@ class Attention(nn.Module):
             v, _ = padded(v, offsets)
             q, k, v = [x.transpose(1, 2) for x in (q, k, v)]
             key_padding_mask = ~mask.squeeze(-1)
-        use_flex = self.backend == "auto" and q.is_cuda and attn_mask is not None
+        # Captured dense-bias gradients are expensive in FlexAttention.
+        # SDPA's memory-efficient CUDA kernel computes them directly. Frozen
+        # biases/inference keep Flex; bias-free packed inputs keep Flash.
+        trainable_bias = (
+            attn_mask is not None and torch.is_grad_enabled() and attn_mask.requires_grad
+        )
+        use_flex = (
+            self.backend == "auto" and q.is_cuda and attn_mask is not None
+            and not trainable_bias
+        )
         if use_flex:
             out = _flex_with_bias(q, k, v, attn_mask, key_padding_mask, scale)
             self.last_backend = "flex"
         else:
-            bias = attn_mask
-            if bias is not None:
-                if bias.ndim == 3:
-                    bias = bias.reshape(
-                        q.shape[0], self.num_heads, q.shape[2], k.shape[2]
-                    )
-                if bias.dtype == torch.bool:
-                    bias = torch.zeros_like(bias, dtype=q.dtype).masked_fill(
-                        bias, -torch.inf
-                    )
-                bias = bias.to(q.dtype)
-            if key_padding_mask is not None:
-                valid = ~key_padding_mask[:, None, None, :]
-                bias = valid if bias is None else bias.masked_fill(~valid, -torch.inf)
+            bias = _sdpa_bias(attn_mask, key_padding_mask, q, k)
             out = F.scaled_dot_product_attention(
                 q, k, v, attn_mask=bias, dropout_p=0.0, scale=scale
             )

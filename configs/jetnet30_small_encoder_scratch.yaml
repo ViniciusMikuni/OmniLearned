@@ -1,0 +1,20 @@
+# From shell/, inside an allocation: ./run.sh jetnet30_small_encoder_scratch.yaml
+path: /pscratch/sd/v/vmikuni/datasets
+outdir: /pscratch/sd/v/vmikuni/PET/checkpoints
+resuming: false
+fine_tune: false
+size: small
+persistent_workers: false
+check_remote: false
+ema: true
+dataset: jetnet30
+mode: encoder
+num_classes: 1
+num_feat: 4
+num_part: 30
+num_tokens: 4
+batch: 64
+epoch: 200
+lr: 5.0e-05
+save_tag: jetnet30_small_encoder_scratch
+wandb: false

@@ -85,11 +85,17 @@ def train(
     num_classes: int = typer.Option(
         2, help="Number of classes in the classification task"
     ),
+    num_lca_classes: int = typer.Option(
+        7, min=2, help="Number of nonnegative LCA classes"
+    ),
+    lca_target: str = typer.Option(
+        "lca_labels", help="HDF5 truth matrix for LCA training or evaluation"
+    ),
     num_gen_classes: int = typer.Option(
         1, help="Number of classes in the particle classification task"
     ),
     mode: str = typer.Option(
-        "classifier", help="Task to run: classifier, generator, pretrain"
+        "classifier", help="Task to run: classifier, generator, pretrain, lca"
     ),
     # Training options
     batch: int = typer.Option(64, help="Batch size"),
@@ -244,12 +250,18 @@ def evaluate(
     num_classes: int = typer.Option(
         2, help="Number of classes in the classification task"
     ),
+    num_lca_classes: int = typer.Option(
+        7, min=2, help="Number of nonnegative LCA classes"
+    ),
+    lca_target: str = typer.Option(
+        "lca_labels", help="HDF5 truth matrix for LCA training or evaluation"
+    ),
     num_gen_classes: int = typer.Option(
         1, help="Number of classes in the particle segmentation task"
     ),
     mode: str = typer.Option(
         "classifier",
-        help="Task to run: classifier, regression, segmentation, generator, encoder, decoder",
+        help="Task to run: classifier, regression, segmentation, lca, generator, encoder, decoder",
     ),
     sbi: bool = typer.Option(
         False,
@@ -430,3 +442,5 @@ def submit_command(
 
 if __name__ == "__main__":
     app()
+
+

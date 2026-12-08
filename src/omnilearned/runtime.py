@@ -57,6 +57,7 @@ def make_model(c, high_level=False):
         "mode",
         "num_classes",
         "num_gen_classes",
+        "num_lca_classes",
         "mlp_drop",
         "attn_drop",
         "feature_drop",
@@ -89,6 +90,8 @@ def make_loader(c, split, rank, size, high_level=False):
         "max_open_files",
         "check_remote",
         "bucket_size",
+        "lca_target",
+        "num_lca_classes",
     ]
     options = {k: c[k] for k in keys if k in c}
     return load_data(
@@ -148,9 +151,17 @@ def metadata(c, model, loader, size, device):
             ).hexdigest(),
             "files": manifests,
             "label_offsets": LABEL_OFFSETS,
-            "validity_feature": 2,
-            "multiplicity_scale": 100,
+            **(
+                {
+                    "particle_mask": "particle_mask",
+                    "lca_target": c.get("lca_target", "lca_labels"),
+                }
+                if c.get("mode") == "lca"
+                else {"validity_feature": 2, "multiplicity_scale": 100}
+            ),
             "training_tail": "drop at most world_size-1",
             "evaluation_order": "file then row, contiguous rank slices",
         },
     }
+
+
