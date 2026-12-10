@@ -701,7 +701,7 @@ def get_param_groups(model, wd, lr, lr_factor=1.0, fine_tune=False, freeze=False
             if not keep_trainable:
                 p.requires_grad = False
         if p.requires_grad:
-            decay = wd if p.ndim > 1 and "token" not in name else 0.0
+            decay = 0.0 if any(key in name for key in ("norm", "token")) else wd
             is_new_layer = name.startswith(
                 (
                     "classifier.out",
