@@ -1,0 +1,30 @@
+# From the OmniLearned root, inside a Perlmutter GPU allocation:
+# bash shell/evaluate.sh evaluate_belle2_small_lca_finetune.yaml
+path: /pscratch/sd/v/vmikuni/datasets
+dataset: belle2_bk
+indir: /pscratch/sd/v/vmikuni/PET/checkpoints
+outdir: /pscratch/sd/v/vmikuni/omnilearned/lca_predictions
+save_tag: belle2_small_lca_finetune
+
+mode: lca
+size: small
+lca_target: lca_labels
+num_lca_classes: 51
+num_feat: 4
+num_part: 64
+num_coord: 2
+use_pid: true
+pid_idx: 4
+pid_dim: 7
+use_add: true
+num_add: 11
+conditional: true
+num_cond: 8
+interaction: true
+local_interaction: true
+interaction_type: lhc
+K: 10
+
+batch: 1024
+num_workers: 2
+persistent_workers: true

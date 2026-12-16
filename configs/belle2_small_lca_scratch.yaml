@@ -1,0 +1,36 @@
+# Run inside a GPU allocation: bash shell/run.sh belle2_small_lca_scratch.yaml
+path: /pscratch/sd/v/vmikuni/datasets
+dataset: belle2_fei
+outdir: /pscratch/sd/v/vmikuni/PET/checkpoints
+save_tag: belle2_small_lca_scratch
+mode: lca
+size: small
+# For native truth in this extended dataset, use lca_labels_native and 7.
+# For a native-only dataset, use lca_labels and 7.
+lca_target: lca_labels
+num_lca_classes: 51
+num_feat: 4
+num_part: 64
+num_coord: 2
+use_pid: true
+pid_idx: 4
+pid_dim: 7
+use_add: true
+num_add: 11
+conditional: true
+num_cond: 8
+interaction: true
+local_interaction: true
+interaction_type: lhc
+K: 10
+check_remote: false
+num_workers: 2
+persistent_workers: true
+batch: 64
+epoch: 30
+ema: false
+resuming: false
+fine_tune: false
+lr: 5.0e-5
+
+

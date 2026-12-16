@@ -63,8 +63,8 @@ def copy_global(source, row, target):
         target["global"].attrs.update(source["global"].attrs)
 
 
-def copy_metadata(source, rows, target, fid, reserved):
-    """Copy all source datasets except data, independently of conditioning.
+def copy_metadata(source, rows, target, fid, reserved, particle_width=None):
+    """Copy source metadata and, for classifier exports, the original particle data.
 
     Event arrays follow prediction order. Non-event datasets are stored once
     per input file under metadata/<file_id>/. Existing output names are skipped.
@@ -80,7 +80,7 @@ def copy_metadata(source, rows, target, fid, reserved):
     def copy(name, dataset):
         if (
             not isinstance(dataset, h5py.Dataset)
-            or name == "data"
+            or (name == "data" and particle_width is None)
             or name.split("/")[0] in reserved
         ):
             return
@@ -88,6 +88,14 @@ def copy_metadata(source, rows, target, fid, reserved):
             key = name
             new = key not in target
             values = dataset[selection]
+            if (
+                particle_width is not None and name in {"data", "data_pid"}
+                and values.ndim >= 2
+                and values.shape[1] == source["data"].shape[1] < particle_width
+            ):
+                padded = np.zeros((len(values), particle_width, *values.shape[2:]), dtype=values.dtype)
+                padded[:, :values.shape[1]] = values
+                values = padded
             append(target, key, values if ordered else values[inverse])
         else:
             key = f"metadata/{fid}/{name}"
@@ -379,7 +387,7 @@ def run(**c):
     tabular = mode in ("classifier", "regression", "segmentation", "lca") or sbi
     has_grafei = None
     try:
-        if mode in ("segmentation", "lca", "generator", "encoder"):
+        if mode in ("classifier", "segmentation", "lca", "generator", "encoder"):
             for path in sources:
                 with h5py.File(path) as source:
                     width = max(width, source["data"].shape[1])
@@ -462,7 +470,6 @@ def run(**c):
                                 device=device,
                                 scan_ranges=ranges,
                                 num_param=len(ranges),
-                                scan_points=c["scan_points"],
                                 nsteps=c["scan_steps"],
                                 refinements=c["scan_refinements"],
                                 probes=c["scan_probes"],
@@ -543,6 +550,7 @@ def run(**c):
                                 "source",
                                 "metadata",
                             } | (LCA_SCORE_FIELDS if mode == "lca" else set()),
+                            particle_width=width if mode == "classifier" else None,
                         )
                     continue
                 for i, (fid, row) in enumerate(rows):
