@@ -6,6 +6,10 @@ float32 class probabilities for unique unordered pairs. Slice either array
 with lca_pair_offsets[i:i+2]; its rows follow np.triu_indices(n, 1) over the
 n real slots from particle_mask[i]. Missing predictions are NaN. Use
 prediction_class_to_native to sum fine-class probabilities into native stages.
+b_assignment_prob has six columns per source slot in b_assignment_classes
+order (unrelated, zero-pad, B+, B-, B0, anti-B0). b_assignment stores their
+indices. Padding has unit probability in column 1. Clipped real slots have
+zero probabilities and hard value -2.
 """
 
 import json
@@ -192,6 +196,12 @@ def load_for_evaluation(c, device, high_level=False):
     if mode in ("pretrain", "pretrain_regression", "pretrain_decoder", "ftag"):
         model_config["mode"] = mode
     model = make_model(model_config, high_level).to(device)
+    if model_config.get("mode") == "lca" and not high_level:
+        state = saved.get("model") or saved.get("state_dict", saved)
+        if any(k.startswith("lca_head.b_assignment.") for k in state):
+            raise ValueError("Unsupported token-based B assignment checkpoint")
+        if not any(k.startswith("generator.") for k in state):
+            model.generator = None  # LCA-only checkpoint
     use_ema = c.get("use_ema", True) and (c.get("mode") == "generator" or high_level)
     if high_level and "ema_model" in saved and use_ema:
         saved["ema"] = saved["ema_model"]
@@ -268,11 +278,30 @@ def encoder_cloud_fields(data, decoded, positions, width, c):
 # One probability vector per unordered pair, ordered by the upper triangle of
 # the real particle slots. Event i occupies lca_pair_offsets[i:i+2].
 LCA_SCORE_FIELDS = {
-    "prediction_prob", "belle2_lca_prob", "lca_pair_offsets", "prediction_class_to_native"
+    "prediction_prob", "belle2_lca_prob", "lca_pair_offsets", "prediction_class_to_native",
+    "b_assignment_prob", "b_assignment", "b_assignment_classes",
 }
 
 
-def lca_batch_scores(probability, raw, rows, dataset, width, clipped):
+def b_assignment_scores(logits, raw, width):
+    """Scatter dense predictions back to the source slots without using truth."""
+    scores = logits.softmax(dim=-1, dtype=torch.float32).cpu().numpy()
+    event, index = np.nonzero(np.arange(scores.shape[1]) < raw["lengths"].numpy()[:, None])
+    selected = scores[event, index]
+    if not np.isfinite(selected).all():
+        raise ValueError("Nonfinite OmniLearned B assignment probability")
+    slots = raw["positions"].numpy()
+    if scores.shape[-1] != 6:
+        raise ValueError(f"Expected six B assignment classes, got {scores.shape[-1]}")
+    probability = np.zeros((len(scores), width, 6), dtype=np.float32)
+    probability[:, :, 1] = 1.0
+    hard = np.ones((len(scores), width), dtype=np.int8)
+    hard[event, slots] = selected.argmax(axis=-1)
+    probability[event, slots] = selected
+    return {"b_assignment_prob": probability, "b_assignment": hard}
+
+
+def lca_batch_scores(probability, raw, rows, dataset, width, clipped, assignments=None):
     values = np.full((len(rows), width, width), -2, dtype=np.int32)
     packed = []
     for i, positions in enumerate(raw["positions"].split(raw["lengths"].tolist())):
@@ -288,6 +317,10 @@ def lca_batch_scores(probability, raw, rows, dataset, width, clipped):
         if clipped:
             fid, row = rows[i]
             original = np.flatnonzero(dataset._get_file(fid)["particle_mask"][row])
+            if assignments is not None and "b_assignment" in assignments:
+                excluded = np.setdiff1d(original, slots, assume_unique=True)
+                assignments["b_assignment"][i, excluded] = -2
+                assignments["b_assignment_prob"][i, excluded] = 0
             n = len(original)
             p = np.searchsorted(original, slots)
             a, b = p[left], p[right]
@@ -344,6 +377,12 @@ def read_grafei_batch(dataset, rows, pair_counts):
 
 
 def finish_lca_scores(output, dataset, target):
+    if "b_assignment_prob" in output:
+        output.create_dataset(
+            "b_assignment_classes",
+            data=["unrelated", "zero-pad", "B+", "B-", "B0", "anti-B0"],
+            dtype=h5py.string_dtype(),
+        )
     total = int(output["lca_pair_offsets"][-1])
     for name in ("prediction_prob", "belle2_lca_prob"):
         if name in output and len(output[name]) != total:
@@ -441,6 +480,8 @@ def run(**c):
                             probabilities = output["lca_logits"].softmax(dim=-1, dtype=torch.float32)
                             prediction = probabilities.cpu().numpy()
                             del probabilities
+                            if "b_assignment_logits" in output:
+                                results.update(b_assignment_scores(output["b_assignment_logits"], raw, width))
                         elif mode == "segmentation":
                             prediction = output["z_pred"].chunk(2, dim=-1)[0]
                         else:
@@ -518,7 +559,7 @@ def run(**c):
                     )
                 elif mode == "lca":
                     values, probabilities, counts = lca_batch_scores(
-                        prediction, raw, rows, loader.dataset, width, c.get("clip_inputs", False)
+                        prediction, raw, rows, loader.dataset, width, c.get("clip_inputs", False), results
                     )
                     if has_grafei:
                         results["belle2_lca_prob"] = read_grafei_batch(loader.dataset, rows, counts)

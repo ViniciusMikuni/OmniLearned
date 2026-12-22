@@ -734,6 +734,33 @@ def lca_loss(logits, labels, particle_mask):
     return total / valid.sum().clamp_min(1)
 
 
+def b_assignment_targets(leaf_b_side, b_pdg_at_decay, particle_mask):
+    """Map generator side indices to unrelated, pad, B+, B-, B0, anti-B0."""
+    if leaf_b_side is None or b_pdg_at_decay is None:
+        raise ValueError("LCA training requires both leaf_b_side and b_pdg_at_decay in the HDF5 files")
+    if leaf_b_side.shape != particle_mask.shape or b_pdg_at_decay.shape != (len(particle_mask), 2):
+        raise ValueError("Expected leaf_b_side [batch, particles] and b_pdg_at_decay [batch, 2]")
+
+    # The loader validates the two signed PDGs. Mixing can give equal flavors.
+    classes = 2 + 2 * (b_pdg_at_decay.abs() == 511).long() + (b_pdg_at_decay < 0)
+    target = classes.gather(1, leaf_b_side.long().clamp_min(0))
+    target.masked_fill_(leaf_b_side < 0, 0)
+    return target.masked_fill_(~particle_mask, 1)
+
+
+def b_assignment_loss(logits, leaf_b_side, b_pdg_at_decay, particle_mask):
+    """Fixed flavor labels, with equal weight per nonempty event."""
+    if logits.shape != (*particle_mask.shape, 6):
+        raise ValueError("Expected six B assignment logits per particle")
+    target = b_assignment_targets(leaf_b_side, b_pdg_at_decay, particle_mask)
+    nll = F.cross_entropy(
+        logits.float().flatten(0, 1), target.flatten(), ignore_index=1, reduction="none"
+    ).view_as(target)
+    counts = particle_mask.sum(dim=1)
+    per_event = nll.sum(dim=1) / counts.clamp_min(1)
+    return per_event.sum() / (counts > 0).sum().clamp_min(1)
+
+
 def get_loss(
     outputs,
     y,
@@ -747,6 +774,8 @@ def get_loss(
     data_pid=None,
     efp_scales=None,
     lca_labels=None,
+    leaf_b_side=None,
+    b_pdg_at_decay=None,
 ):
     terms, zero = {}, outputs["x"].sum() * 0
 
@@ -788,6 +817,10 @@ def get_loss(
     mask = outputs["mask"].squeeze(-1)
     if mode == "lca":
         terms["loss_lca"] = lca_loss(outputs["lca_logits"], lca_labels, mask)
+        if "b_assignment_logits" in outputs:
+            terms["loss_b_assignment"] = b_assignment_loss(
+                outputs["b_assignment_logits"], leaf_b_side, b_pdg_at_decay, mask
+            )
     if outputs.get("z_pred") is not None:
         pred = outputs["z_pred"]
         if data_pid is not None:

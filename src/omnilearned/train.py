@@ -67,6 +67,8 @@ def batch_loss(model, batch, c, high_level, logs):
         logs=logs,
         efp_scales=c.get("efp_scales"),
         lca_labels=batch.get("lca_labels"),
+        leaf_b_side=batch.get("leaf_b_side"),
+        b_pdg_at_decay=batch.get("b_pdg_at_decay"),
         data_pid=(
             dense_batch(batch)["data_pid"]
             if batch.get("data_pid") is not None
@@ -222,7 +224,7 @@ def pass_epoch(
     else:
         keys.extend(("loss_mass_efp", "loss_exist"))
     if c.get("mode") == "lca":
-        keys.append("loss_lca")
+        keys.extend(("loss_lca", "loss_b_assignment"))
     values = torch.tensor(
         [totals.get(k, 0.0) for k in keys] + [n_events],
         device=device,
@@ -503,7 +505,9 @@ def run(high_level=False, **c):
             )
             if c.get("mode") == "lca":
                 print(
-                    f"LCA loss (train/val): {train_logs['loss_lca']:.4f} / {val_logs['loss_lca']:.4f}"
+                    f"LCA loss (train/val): {train_logs['loss_lca']:.4f} / {val_logs['loss_lca']:.4f}, "
+                    f"B flavor loss (train/val): {train_logs['loss_b_assignment']:.4f} / "
+                    f"{val_logs['loss_b_assignment']:.4f}"
                 )
             else:
                 print(

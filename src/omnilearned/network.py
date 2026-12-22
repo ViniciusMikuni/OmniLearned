@@ -122,10 +122,9 @@ class PET2(nn.Module):
             "pretrain_regression",
             "pretrain_decoder",
         ]
-        use_generator = self.mode in [
+        segmentation = self.mode in ("segmentation", "ftag", "lca")
+        use_generator = segmentation or self.mode in [
             "generator",
-            "segmentation",
-            "ftag",
             "pretrain",
             "pretrain_decoder",
             "pretrain_regression",
@@ -161,8 +160,10 @@ class PET2(nn.Module):
             )
 
         if use_generator:
+            if self.mode == "lca":
+                num_gen_classes = 6
             self.generator = PET_generator(
-                num_gen_classes if self.mode in ("segmentation", "ftag") else input_dim,
+                num_gen_classes if segmentation else input_dim,
                 base_dim,
                 num_transformers=num_transformers_head,
                 num_heads=num_heads,
@@ -174,10 +175,7 @@ class PET2(nn.Module):
                 num_tokens=num_tokens,
                 num_add=self.num_add,
                 num_classes=num_classes,
-                skip_pid=(num_classes == 1)
-                | (self.mode == "segmentation")
-                | (self.mode == "pretrain_regression")
-                | (self.mode == "ftag"),
+                skip_pid=segmentation or num_classes == 1 or self.mode == "pretrain_regression",
                 use_attn=use_attn,
             )
 
@@ -318,11 +316,18 @@ class PET2(nn.Module):
         }
         if self.mode == "lca":
             result["lca_logits"] = self.lca_head(*body_output)
+            if self.generator is not None:
+                assignment = self.generator(x_body, mask=body_mask)
+                # Class 1 is reserved for padding, as in the training targets.
+                pad = torch.arange(6, device=mask.device) == 1
+                result["b_assignment_logits"] = assignment.masked_fill(
+                    mask == pad, torch.finfo(assignment.dtype).min
+                )
         return result
 
 
 class PETLCA(nn.Module):
-    """Contextualize particles and score unordered pairs in the same event."""
+    """Score unordered particle pairs from the PET body."""
 
     def __init__(
         self,
@@ -342,7 +347,7 @@ class PETLCA(nn.Module):
             raise ValueError("num_lca_classes must be at least 2")
         self.prefix = prefix
         self.num_classes = num_classes
-        self.rank = dim // num_heads
+        self.use_interaction_bias = use_interaction_bias
         self.blocks = nn.ModuleList(
             AttBlock(
                 dim=dim,
@@ -356,29 +361,38 @@ class PETLCA(nn.Module):
             )
             for _ in range(2)
         )
-        self.pair_projection = nn.Linear(dim, 2 * num_classes * self.rank)
-        self.interaction_projection = (
-            nn.Linear(num_heads, num_classes, bias=False) if use_interaction_bias else None
+        pair_dim = 3 * dim + (num_heads if use_interaction_bias else 0)
+        hidden_dim = int(mlp_ratio * dim)
+        self.pair_mlp = nn.Sequential(
+            nn.Linear(pair_dim, hidden_dim),
+            act_layer(),
+            nn.Dropout(mlp_drop),
+            nn.Linear(hidden_dim, num_classes),
         )
 
     def forward(self, tokens, mask, attention_bias=None, particle_bias=None):
         for block in self.blocks:
             tokens = block(tokens, mask=mask, attn_mask=attention_bias)
-        particles = tokens[:, self.prefix :]
+        particles = tokens[:, self.prefix:]
         b, n, _ = particles.shape
-        q, k = (
-            self.pair_projection(particles)
-            .reshape(b, n, self.num_classes, 2 * self.rank)
-            .transpose(1, 2)
-            .chunk(2, dim=-1)
-        )
-        scores = (q * self.rank**-0.5) @ k.transpose(-1, -2)
-        if self.interaction_projection is not None:
-            # Use the finite particle-only bias; the attention mask includes -inf padding.
-            class_bias = self.interaction_projection(particle_bias.movedim(1, -1))
-            scores = scores + class_bias.movedim(-1, 1)
-        # Symmetrize both terms, including directional or dropout-dependent biases.
-        return ((scores + scores.transpose(-1, -2)) * 0.5).movedim(1, -1)
+        valid = mask[:, self.prefix:, 0].bool()
+
+        # Score each real, unordered pair once, including when dropout is active.
+        pairs = (valid[:, :, None] & valid[:, None, :]).triu(diagonal=1)
+        batch, i, j = pairs.nonzero(as_tuple=True)
+        left, right = particles[batch, i], particles[batch, j]
+        features = [left + right, (left - right).abs(), left * right]
+        if self.use_interaction_bias:
+            # Use the finite particle bias, symmetrized before the nonlinear readout.
+            bias = particle_bias.movedim(1, -1)
+            pair_bias = (bias[batch, i, j] + bias[batch, j, i]) * 0.5
+            features.append(pair_bias.to(left.dtype))
+
+        logits = self.pair_mlp(torch.cat(features, dim=-1))
+        scores = logits.new_zeros((b, n, n, self.num_classes))
+        scores[batch, i, j] = logits
+        scores[batch, j, i] = logits
+        return scores
 
 
 class PET_decoder(nn.Module):

@@ -316,6 +316,14 @@ class HEPDataset(Dataset):
             raise ValueError(
                 f"Expected a signed integer LCA matrix aligned with particle_mask in {source.filename}"
             )
+        sides = source.get("leaf_b_side")
+        if sides is not None and (sides.shape != (n, width) or sides.dtype.kind != "i"):
+            raise ValueError(
+                f"Expected signed integer leaf_b_side aligned with particle_mask in {source.filename}"
+            )
+        pdg = source.get("b_pdg_at_decay")
+        if pdg is not None and (pdg.shape != (n, 2) or pdg.dtype.kind != "i"):
+            raise ValueError(f"Expected signed b_pdg_at_decay of shape ({n}, 2) in {source.filename}")
         vocab = target.attrs.get("id_to_native_and_species")
         expected = len(json.loads(vocab)) if vocab is not None else None
         if self.lca_target == "lca_labels_native" and "lca_labels" in source:
@@ -326,6 +334,37 @@ class HEPDataset(Dataset):
             raise ValueError(
                 f"num_lca_classes={self.num_lca_classes} disagrees with {self.lca_target} vocabulary in {source.filename}"
             )
+
+    def _batch_keys(self, source, previous):
+        keys = ["pid"] + ([] if self.global_only else ["data"])
+        if self.use_cond:
+            keys.append("global")
+        if self.mode in ("ftag", "segmentation"):
+            keys.append("data_pid")
+        if self.mode == "lca":
+            keys.extend(("particle_mask", self.lca_target))
+            if "leaf_b_side" in source:
+                keys.append("leaf_b_side")
+                if "b_pdg_at_decay" in source:
+                    keys.append("b_pdg_at_decay")
+            if previous is not None and keys != previous:
+                raise ValueError("Inconsistent B truth fields across LCA files in a batch")
+        return keys
+
+    @staticmethod
+    def _selected_sides(values, index):
+        # Only selected particles have a target. A real -1 is unrelated, not padding.
+        sides = torch.as_tensor(values)[index]
+        if ((sides < -1) | (sides > 1)).any():
+            raise ValueError("Expected leaf_b_side in {-1, 0, 1} for selected particles")
+        return sides.to(torch.int8)
+
+    @staticmethod
+    def _b_pdg(values):
+        pdg = torch.as_tensor(values)
+        if ((pdg.abs() != 521) & (pdg.abs() != 511)).any():
+            raise ValueError("b_pdg_at_decay must contain only +521, -521, +511 or -511")
+        return pdg.int()
 
     def _sample(self, fid, row, arrays):
         # Match upstream: pretrain preserves global IDs; standalone subtracts.
@@ -371,6 +410,10 @@ class HEPDataset(Dataset):
                     f"LCA target exceeds num_lca_classes={self.num_lca_classes} in file {fid}, row {row}"
                 )
             out["lca_labels"] = labels
+            if "leaf_b_side" in arrays:
+                out["leaf_b_side"] = self._selected_sides(arrays["leaf_b_side"], positions)
+            if "b_pdg_at_decay" in arrays:
+                out["b_pdg_at_decay"] = self._b_pdg(arrays["b_pdg_at_decay"])
         if "data_pid" in arrays:
             out["data_pid"] = torch.as_tensor(
                 arrays["data_pid"],
@@ -383,16 +426,11 @@ class HEPDataset(Dataset):
         for order, index in enumerate(indices):
             fid, row = self.file_indices[index]
             groups.setdefault(fid, []).append((order, row))
+        keys = None
         for fid, requests_ in groups.items():
             source = self._get_file(fid)
             rows, inverse = np.unique([r for _, r in requests_], return_inverse=True)
-            keys = ["pid"] + ([] if self.global_only else ["data"])
-            if self.use_cond:
-                keys.append("global")
-            if self.mode in ("ftag", "segmentation"):
-                keys.append("data_pid")
-            if self.mode == "lca":
-                keys.extend(("particle_mask", self.lca_target))
+            keys = self._batch_keys(source, keys)
             selection = (
                 slice(int(rows[0]), int(rows[-1]) + 1)
                 if len(rows) == rows[-1] - rows[0] + 1
@@ -454,9 +492,16 @@ class HEPDataset(Dataset):
         if self.mode == "lca":
             source = torch.as_tensor(arrays[self.lca_target])
             width = max(1, int(lengths.max()))
+            column = torch.arange(len(event)) - offsets[event]
+            if "leaf_b_side" in arrays:
+                sides = self._selected_sides(arrays["leaf_b_side"], (event, positions))
+                out["leaf_b_side"] = sides.new_full((batch, width), -2)
+                out["leaf_b_side"][event, column] = sides
+            if "b_pdg_at_decay" in arrays:
+                out["b_pdg_at_decay"] = self._b_pdg(arrays["b_pdg_at_decay"])
             if stored_width:
                 selected = torch.zeros((batch, width), dtype=torch.long)
-                selected[event, torch.arange(len(event)) - offsets[event]] = positions
+                selected[event, column] = positions
                 labels = source[
                     torch.arange(batch)[:, None, None],
                     selected[:, :, None], selected[:, None, :],
@@ -489,13 +534,7 @@ class HEPDataset(Dataset):
             if isinstance(self.file_indices, IndexTable)
             else np.asarray([self.file_indices[i] for i in indices], dtype=np.int64)
         )
-        keys = ["pid"] + ([] if self.global_only else ["data"])
-        if self.use_cond:
-            keys.append("global")
-        if self.mode in ("ftag", "segmentation"):
-            keys.append("data_pid")
-        if self.mode == "lca":
-            keys.extend(("particle_mask", self.lca_target))
+        keys = None
         files, first = np.unique(identities[:, 0], return_index=True)
         compatible = {}
         # Preserve first-use file order (and the existing file-handle LRU).
@@ -507,6 +546,7 @@ class HEPDataset(Dataset):
                 if len(rows) == rows[-1] - rows[0] + 1 else rows
             )
             source = self._get_file(int(fid))
+            keys = self._batch_keys(source, keys)
             arrays = {key: source[key][selection][inverse] for key in keys}
             shape = tuple((key, arrays[key].shape[1:], arrays[key].dtype.str) for key in keys)
             compatible.setdefault(shape, []).append((order, arrays))
@@ -537,7 +577,7 @@ def _merge_prepared_batches(parts, size):
     """Restore event and particle order across different stored array shapes."""
     first = parts[0][1]
     out = {}
-    for key in ("y", "file_id", "row_id", "cond", "stored_shape", "lengths"):
+    for key in ("y", "file_id", "row_id", "cond", "stored_shape", "lengths", "b_pdg_at_decay"):
         if key not in first:
             continue
         template = first[key]
@@ -568,9 +608,13 @@ def _merge_prepared_batches(parts, size):
     if "lca_labels" in first:
         width = max(1, int(lengths.max()))
         out["lca_labels"] = first["lca_labels"].new_full((size, width, width), -2)
+        if "leaf_b_side" in first:
+            out["leaf_b_side"] = first["leaf_b_side"].new_full((size, width), -2)
         for order, batch, _ in parts:
             n = batch["lca_labels"].shape[1]
             out["lca_labels"][order, :n, :n] = batch["lca_labels"].to(out["lca_labels"].dtype)
+            if "leaf_b_side" in first:
+                out["leaf_b_side"][order, :n] = batch["leaf_b_side"]
     return out
 
 
@@ -603,9 +647,20 @@ def collate_point_cloud(batch, max_part=None, k=None):
     if "lca_labels" in batch[0]:
         width = max(1, int(lengths.max()))
         labels = batch[0]["lca_labels"].new_full((len(batch), width, width), -2)
+        has_pdg = "b_pdg_at_decay" in batch[0]
+        if any(("b_pdg_at_decay" in sample) != has_pdg for sample in batch):
+            raise ValueError("Cannot mix samples with and without b_pdg_at_decay in one batch")
+        if has_pdg:
+            out["b_pdg_at_decay"] = torch.stack([b["b_pdg_at_decay"] for b in batch])
+        if "leaf_b_side" in batch[0]:
+            out["leaf_b_side"] = batch[0]["leaf_b_side"].new_full((len(batch), width), -2)
         for i, sample in enumerate(batch):
             n = len(sample["X"])
             labels[i, :n, :n] = sample["lca_labels"]
+            if ("leaf_b_side" in sample) != ("leaf_b_side" in out):
+                raise ValueError("Cannot mix samples with and without leaf_b_side in one batch")
+            if "leaf_b_side" in out:
+                out["leaf_b_side"][i, :n] = sample["leaf_b_side"]
         out["lca_labels"] = labels
     return out
 
