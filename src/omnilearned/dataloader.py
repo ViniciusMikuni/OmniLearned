@@ -321,9 +321,6 @@ class HEPDataset(Dataset):
             raise ValueError(
                 f"Expected signed integer leaf_b_side aligned with particle_mask in {source.filename}"
             )
-        pdg = source.get("b_pdg_at_decay")
-        if pdg is not None and (pdg.shape != (n, 2) or pdg.dtype.kind != "i"):
-            raise ValueError(f"Expected signed b_pdg_at_decay of shape ({n}, 2) in {source.filename}")
         vocab = target.attrs.get("id_to_native_and_species")
         expected = len(json.loads(vocab)) if vocab is not None else None
         if self.lca_target == "lca_labels_native" and "lca_labels" in source:
@@ -345,8 +342,6 @@ class HEPDataset(Dataset):
             keys.extend(("particle_mask", self.lca_target))
             if "leaf_b_side" in source:
                 keys.append("leaf_b_side")
-                if "b_pdg_at_decay" in source:
-                    keys.append("b_pdg_at_decay")
             if previous is not None and keys != previous:
                 raise ValueError("Inconsistent B truth fields across LCA files in a batch")
         return keys
@@ -358,13 +353,6 @@ class HEPDataset(Dataset):
         if ((sides < -1) | (sides > 1)).any():
             raise ValueError("Expected leaf_b_side in {-1, 0, 1} for selected particles")
         return sides.to(torch.int8)
-
-    @staticmethod
-    def _b_pdg(values):
-        pdg = torch.as_tensor(values)
-        if ((pdg.abs() != 521) & (pdg.abs() != 511)).any():
-            raise ValueError("b_pdg_at_decay must contain only +521, -521, +511 or -511")
-        return pdg.int()
 
     def _sample(self, fid, row, arrays):
         # Match upstream: pretrain preserves global IDs; standalone subtracts.
@@ -412,8 +400,6 @@ class HEPDataset(Dataset):
             out["lca_labels"] = labels
             if "leaf_b_side" in arrays:
                 out["leaf_b_side"] = self._selected_sides(arrays["leaf_b_side"], positions)
-            if "b_pdg_at_decay" in arrays:
-                out["b_pdg_at_decay"] = self._b_pdg(arrays["b_pdg_at_decay"])
         if "data_pid" in arrays:
             out["data_pid"] = torch.as_tensor(
                 arrays["data_pid"],
@@ -497,8 +483,6 @@ class HEPDataset(Dataset):
                 sides = self._selected_sides(arrays["leaf_b_side"], (event, positions))
                 out["leaf_b_side"] = sides.new_full((batch, width), -2)
                 out["leaf_b_side"][event, column] = sides
-            if "b_pdg_at_decay" in arrays:
-                out["b_pdg_at_decay"] = self._b_pdg(arrays["b_pdg_at_decay"])
             if stored_width:
                 selected = torch.zeros((batch, width), dtype=torch.long)
                 selected[event, column] = positions
@@ -577,7 +561,7 @@ def _merge_prepared_batches(parts, size):
     """Restore event and particle order across different stored array shapes."""
     first = parts[0][1]
     out = {}
-    for key in ("y", "file_id", "row_id", "cond", "stored_shape", "lengths", "b_pdg_at_decay"):
+    for key in ("y", "file_id", "row_id", "cond", "stored_shape", "lengths"):
         if key not in first:
             continue
         template = first[key]
@@ -647,11 +631,6 @@ def collate_point_cloud(batch, max_part=None, k=None):
     if "lca_labels" in batch[0]:
         width = max(1, int(lengths.max()))
         labels = batch[0]["lca_labels"].new_full((len(batch), width, width), -2)
-        has_pdg = "b_pdg_at_decay" in batch[0]
-        if any(("b_pdg_at_decay" in sample) != has_pdg for sample in batch):
-            raise ValueError("Cannot mix samples with and without b_pdg_at_decay in one batch")
-        if has_pdg:
-            out["b_pdg_at_decay"] = torch.stack([b["b_pdg_at_decay"] for b in batch])
         if "leaf_b_side" in batch[0]:
             out["leaf_b_side"] = batch[0]["leaf_b_side"].new_full((len(batch), width), -2)
         for i, sample in enumerate(batch):

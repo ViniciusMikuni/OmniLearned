@@ -68,7 +68,6 @@ def batch_loss(model, batch, c, high_level, logs):
         efp_scales=c.get("efp_scales"),
         lca_labels=batch.get("lca_labels"),
         leaf_b_side=batch.get("leaf_b_side"),
-        b_pdg_at_decay=batch.get("b_pdg_at_decay"),
         data_pid=(
             dense_batch(batch)["data_pid"]
             if batch.get("data_pid") is not None
@@ -506,7 +505,7 @@ def run(high_level=False, **c):
             if c.get("mode") == "lca":
                 print(
                     f"LCA loss (train/val): {train_logs['loss_lca']:.4f} / {val_logs['loss_lca']:.4f}, "
-                    f"B flavor loss (train/val): {train_logs['loss_b_assignment']:.4f} / "
+                    f"B assignment loss (train/val): {train_logs['loss_b_assignment']:.4f} / "
                     f"{val_logs['loss_b_assignment']:.4f}"
                 )
             else:

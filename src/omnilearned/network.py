@@ -161,7 +161,7 @@ class PET2(nn.Module):
 
         if use_generator:
             if self.mode == "lca":
-                num_gen_classes = 6
+                num_gen_classes = 4  # unrelated, padding, B1, B2
             self.generator = PET_generator(
                 num_gen_classes if segmentation else input_dim,
                 base_dim,
@@ -319,7 +319,7 @@ class PET2(nn.Module):
             if self.generator is not None:
                 assignment = self.generator(x_body, mask=body_mask)
                 # Class 1 is reserved for padding, as in the training targets.
-                pad = torch.arange(6, device=mask.device) == 1
+                pad = torch.arange(assignment.size(-1), device=mask.device) == 1
                 result["b_assignment_logits"] = assignment.masked_fill(
                     mask == pad, torch.finfo(assignment.dtype).min
                 )
@@ -1041,5 +1041,4 @@ class MLPGEN(nn.Module):
             z = blk(z)
         z = self.out(z)
         return z
-
 

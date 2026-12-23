@@ -6,9 +6,10 @@ float32 class probabilities for unique unordered pairs. Slice either array
 with lca_pair_offsets[i:i+2]; its rows follow np.triu_indices(n, 1) over the
 n real slots from particle_mask[i]. Missing predictions are NaN. Use
 prediction_class_to_native to sum fine-class probabilities into native stages.
-b_assignment_prob has six columns per source slot in b_assignment_classes
-order (unrelated, zero-pad, B+, B-, B0, anti-B0). b_assignment stores their
-indices. Padding has unit probability in column 1. Clipped real slots have
+b_assignment_prob follows b_assignment_classes. B1 and B2 are interchangeable
+within each event and carry no flavor information. Earlier six-class checkpoints
+retain their original flavor outputs. b_assignment stores the predicted indices.
+Padding has unit probability in column 1. Clipped real slots have
 zero probabilities and hard value -2.
 """
 
@@ -202,6 +203,11 @@ def load_for_evaluation(c, device, high_level=False):
             raise ValueError("Unsupported token-based B assignment checkpoint")
         if not any(k.startswith("generator.") for k in state):
             model.generator = None  # LCA-only checkpoint
+        elif state["generator.out.weight"].shape[0] == 6:
+            # Older LCA configs did not record the actual flavor output width.
+            model.generator.out = torch.nn.Linear(
+                model.generator.out.in_features, 6, device=device
+            )
     use_ema = c.get("use_ema", True) and (c.get("mode") == "generator" or high_level)
     if high_level and "ema_model" in saved and use_ema:
         saved["ema"] = saved["ema_model"]
@@ -283,6 +289,12 @@ LCA_SCORE_FIELDS = {
 }
 
 
+B_ASSIGNMENT_CLASSES = {
+    4: ["unrelated", "zero-pad", "B1", "B2"],
+    6: ["unrelated", "zero-pad", "B+", "B-", "B0", "anti-B0"],
+}
+
+
 def b_assignment_scores(logits, raw, width):
     """Scatter dense predictions back to the source slots without using truth."""
     scores = logits.softmax(dim=-1, dtype=torch.float32).cpu().numpy()
@@ -291,9 +303,10 @@ def b_assignment_scores(logits, raw, width):
     if not np.isfinite(selected).all():
         raise ValueError("Nonfinite OmniLearned B assignment probability")
     slots = raw["positions"].numpy()
-    if scores.shape[-1] != 6:
-        raise ValueError(f"Expected six B assignment classes, got {scores.shape[-1]}")
-    probability = np.zeros((len(scores), width, 6), dtype=np.float32)
+    classes = scores.shape[-1]
+    if classes not in B_ASSIGNMENT_CLASSES:
+        raise ValueError(f"Unsupported B assignment width: {classes}")
+    probability = np.zeros((len(scores), width, classes), dtype=np.float32)
     probability[:, :, 1] = 1.0
     hard = np.ones((len(scores), width), dtype=np.int8)
     hard[event, slots] = selected.argmax(axis=-1)
@@ -380,7 +393,7 @@ def finish_lca_scores(output, dataset, target):
     if "b_assignment_prob" in output:
         output.create_dataset(
             "b_assignment_classes",
-            data=["unrelated", "zero-pad", "B+", "B-", "B0", "anti-B0"],
+            data=B_ASSIGNMENT_CLASSES[output["b_assignment_prob"].shape[-1]],
             dtype=h5py.string_dtype(),
         )
     total = int(output["lca_pair_offsets"][-1])
